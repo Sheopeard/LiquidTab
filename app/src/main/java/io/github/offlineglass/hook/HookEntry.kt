@@ -13,6 +13,7 @@ import io.github.offlineglass.hook.adapters.TargetAdapterRegistry
 
 class HookEntry {
     fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (!io.github.offlineglass.targets.XiaomiSystemTargets.isAvailable(lpparam.packageName)) return
         val spec = AppCatalog.forPackage(lpparam.packageName) ?: return
         if (!spec.hooksAllProcesses && lpparam.processName != lpparam.packageName &&
             spec.uiProcessSuffixes.none { lpparam.processName == "${lpparam.packageName}:$it" }
@@ -131,7 +132,8 @@ class HookEntry {
                         val contract = io.github.offlineglass.config.ConfigContract
                         val sourcePackage = extras.getString(contract.KEY_PACKAGE)
                         if (sourcePackage != spec.packageName && sourcePackage != context.packageName) return
-                        if (!extras.containsKey(contract.KEY_REVISION)) return
+                        if (!extras.containsKey(contract.KEY_REVISION) ||
+                            extras.getBoolean(contract.KEY_TRANSIENT_PREVIEW, false)) return
                         HookConfigReader.acceptPushedConfig(spec.packageName,
                             io.github.offlineglass.config.GlassConfig.fromBundle(extras),
                             revision = extras.getLong(contract.KEY_REVISION, -1L))

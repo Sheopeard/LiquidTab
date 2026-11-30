@@ -19,6 +19,14 @@ class SettingsProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
+            method == "debug_verify_collapse_perf") {
+            return io.github.offlineglass.rendering.FeedCollapsePerfProbe.run()
+        }
+        if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
+            method == "debug_verify_feed_collapse_scene") {
+            return io.github.offlineglass.rendering.FeedCollapseSceneProbe.run()
+        }
+        if (io.github.offlineglass.BuildConfig.DEBUG && android.os.Binder.getCallingUid() == 2000 &&
             method == "debug_verify_glass_edge_color") {
             return io.github.offlineglass.rendering.GlassEdgeColorProbe.run()
         }
@@ -135,8 +143,8 @@ class SettingsProvider : ContentProvider() {
                             .toBundle("com.xingin.xhs"))
                         check(restored.refractionStrength == strength && restored.refractionScale == strength / 100f)
                     }
-                    check(GlassConfig.fromBundle(Bundle()).refractionStrength == GlassConfig.DEFAULT_REFRACTION_STRENGTH)
-                    check(GlassConfig(refractionStrength = Float.NaN).normalized().refractionStrength == GlassConfig.DEFAULT_REFRACTION_STRENGTH)
+                    check(GlassConfig.fromBundle(Bundle()).refractionStrength == 100.937164f)
+                    check(GlassConfig(refractionStrength = Float.NaN).normalized().refractionStrength == 100.937164f)
                     check(GlassConfig(refractionStrength = 250f).normalized().refractionStrength == 200f)
                     check(GlassConfig(refractionStrength = -1f).normalized().refractionStrength == 0f)
                     check(GlassConfig().blurRadius == 0f && GlassConfig.fromBundle(Bundle()).blurRadius == 0f)

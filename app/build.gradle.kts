@@ -3,7 +3,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val scopeTemplate = layout.projectDirectory.file("xposed-scope.list")
+val generatedScope = layout.buildDirectory.dir("generated/liquidtabScope")
+val generatedLegacyScope = layout.buildDirectory.dir("generated/liquidtabLegacyScope")
+val generateLiquidTabScope by tasks.registering {
+    inputs.file(scopeTemplate)
+    outputs.dirs(generatedScope, generatedLegacyScope)
+    doLast {
+        val entries = scopeTemplate.asFile.readLines()
+        val output = generatedScope.get().file("META-INF/xposed/scope.list").asFile
+        output.parentFile.mkdirs()
+        val scopeText = entries.joinToString(separator = "\n", postfix = "\n")
+        output.writeText(scopeText)
+        val legacy = generatedLegacyScope.get().file("xposed_scope").asFile
+        legacy.parentFile.mkdirs()
+        legacy.writeText(scopeText)
+    }
+}
+
 android {
+    sourceSets.getByName("main").resources.srcDir(generatedScope.get().asFile)
+    sourceSets.getByName("main").assets.srcDir(generatedLegacyScope.get().asFile)
     namespace = "io.github.offlineglass"
     compileSdk = 37
 
@@ -11,8 +31,8 @@ android {
         applicationId = "com.sheopeard.liquidtab"
         minSdk = 35
         targetSdk = 37
-        versionCode = 227
-        versionName = "2.1.21"
+        versionCode = 228
+        versionName = "2.2.01"
         buildConfigField("Boolean", "BETA_BUILD", "false")
 
         vectorDrawables.useSupportLibrary = true
@@ -40,6 +60,11 @@ android {
         )
     }
 
+    lint {
+        // Xposed target-process reflection uses HiddenApiBypass at runtime.
+        disable += "BlockedPrivateApi"
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ""
@@ -55,6 +80,8 @@ android {
         }
     }
 }
+
+tasks.named("preBuild").configure { dependsOn(generateLiquidTabScope) }
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))

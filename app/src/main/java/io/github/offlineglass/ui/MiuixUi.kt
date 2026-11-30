@@ -1,6 +1,5 @@
 package io.github.offlineglass.ui
 
-
 import io.github.offlineglass.rendering.postureDropShadow
 
 import androidx.activity.compose.BackHandler
@@ -94,6 +93,7 @@ import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.TextButton
 import io.github.offlineglass.ui.ManagerStyleSlider as Slider
 import top.yukonga.miuix.kmp.basic.SliderDefaults
 import io.github.offlineglass.ui.ManagerMiuixText as Text
@@ -147,7 +147,7 @@ fun MiuixManager(
                 onBack = when {
                     selectedPage == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> ({ homeSubpageName = ManagerHomeSubpage.NONE.name })
                     selectedPage == ManagerPage.APPS && entryTarget != null -> ({
-                        entryTargetKey = entryTargetKey?.substringBefore('/')?.takeIf { entryTargetKey?.contains('/') == true }
+                        entryTargetKey = entryTargetKey?.substringBefore('/')?.takeIf { it != entryTargetKey }
                     })
                     else -> null
                 },
@@ -427,7 +427,7 @@ private fun MiuixApps(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     BackHandler(enabled = entryTargetKey != null) {
-        onEntryTargetChange(entryTargetKey?.substringBefore('/')?.takeIf { entryTargetKey?.contains('/') == true })
+        onEntryTargetChange(entryTargetKey?.substringBefore('/')?.takeIf { it != entryTargetKey })
     }
     // Ordinary transitions for both toolbar and system back. Navigation's
     // predictive scene previously consumed system pop with a None transition.
@@ -449,9 +449,7 @@ private fun MiuixApps(
                 if (target != null) {
                     if (key == DouyinTopChannels.SETTINGS_ROUTE) MiuixDouyinTopChannels(target, settings, padding, actions)
                     else if (key == TikTokTopChannels.ROUTE) MiuixTikTokTopChannels(target, settings, padding, actions)
-                    else MiuixAppOverride(target, settings, padding, actions) {
-                        onEntryTargetChange(if (target.key == "tiktok") TikTokTopChannels.ROUTE else DouyinTopChannels.SETTINGS_ROUTE)
-                    }
+                    else MiuixAppOverride(target, settings, padding, actions, onEntryTargetChange)
                 }
             }
         }
@@ -469,7 +467,7 @@ private fun MiuixAppList(
 ) {
     val targets = remember(query, settings.appEnabled, settings.installedPackages) {
         AppCatalog.uiTargets.filter {
-            (it.alwaysShowInManager || it.packageName in settings.installedPackages) &&
+            io.github.offlineglass.targets.XiaomiSystemTargets.isVisibleInManager(it, settings.installedPackages) &&
                 (query.isBlank() || it.displayName.contains(query, true) || it.packageName.contains(query, true))
         }.sortedBy { settings.appEnabled[it.packageName] == false }
     }
@@ -481,20 +479,18 @@ private fun MiuixAppList(
         bottom = padding.calculateBottomPadding())) {
         items(targets, key = { it.packageName }) { target ->
             Card(Modifier.fillMaxWidth(), allowTilt = false) {
-                    ArrowPreference(
-                        title = target.displayName,
-                        summary = when (target.key) {
-                            else -> "${target.packageName} · 底栏入口设置"
-                        },
-                        startAction = { AppIcon(target.packageName, target.displayName, Modifier.padding(end = 8.dp)) },
-                        endActions = {
-                            ManagerStyleSwitch(
-                                checked = settings.appEnabled[target.packageName] != false,
-                                onCheckedChange = { actions.setAppEnabled(target.packageName, it) },
-                            )
-                        },
-                        onClick = { onEntryTargetChange(target.key) },
-                    )
+                ArrowPreference(
+                    title = target.displayName,
+                    summary = "${target.packageName} · 底栏入口设置",
+                    startAction = { AppIcon(target.packageName, target.displayName, Modifier.padding(end = 8.dp)) },
+                    endActions = {
+                        ManagerStyleSwitch(
+                            checked = settings.appEnabled[target.packageName] != false,
+                            onCheckedChange = { actions.setAppEnabled(target.packageName, it) },
+                        )
+                    },
+                    onClick = { onEntryTargetChange(target.key) },
+                )
             }
         }
     }
@@ -597,13 +593,25 @@ private fun MiuixTikTokTopChannels(target: TargetSpec, settings: ManagerSettings
 
 @Composable
 private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padding: PaddingValues, actions: UiActions,
-    onTopChannels: () -> Unit) {
+    onNavigate: (String) -> Unit) {
     val context = LocalContext.current
     val config = settings.appConfigs[target.packageName] ?: settings.glass
     val labels = if (target.key == "spotify") emptyList() else entryLabels(target.key, settings)
     val toggleIndices = labels.indices.filter { labels[it].isNotBlank() }
     val enabledCount = toggleIndices.count { it !in target.automaticEntryIndices && config.hiddenMask and (1 shl it) == 0 }
     MiuixList(padding) {
+        if (target.key == "apple_music" || target.key == "apple_classical") {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "经典玫红",
+                        summary = "将应用强调色切换为 #FA2D48。",
+                        checked = config.appleMusicClassicAccent,
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(appleMusicClassicAccent = it)) },
+                    )
+                }
+            }
+        }
         if (target.key == "wechat") {
             item {
                 Card(Modifier.fillMaxWidth()) {
@@ -655,21 +663,17 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                 }
             }
         }
-        if (target.key == "x") {
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    SwitchPreference(
-                        title = "自动隐藏底栏",
-                        summary = "开启：信息流上滑收起、下滑展开，跟随原生节奏；关闭：滚动时底栏与发布键始终显示。帖子详情页仍会隐藏。",
-                        checked = config.xAutoHideBar,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(xAutoHideBar = it)) },
-                    )
-                }
-            }
-        }
         if (target.key == "tiktok") {
             item {
                 Card(Modifier.fillMaxWidth()) {
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MiuixEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(douyinCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
                     SwitchPreference(title = "液态玻璃顶栏", summary = "保留原生频道和点击操作，使用胶囊顶栏与完整频道菜单。",
                         checked = config.tiktokTopBar,
                         onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(tiktokTopBar = it)) })
@@ -690,6 +694,37 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                 }
             }
         }
+        if (target.key == "hongguo") {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "重构顶栏",
+                        summary = "开启后在顶栏显示全部频道。关闭后恢复红果原生顶栏。",
+                        checked = config.hongguoTopBar,
+                        onCheckedChange = {
+                            actions.setAppConfig(target.packageName, config.copy(hongguoTopBar = it))
+                        },
+                    )
+                    SwitchPreference(
+                        title = "底栏右侧独立搜索键",
+                        summary = "将顶栏搜索移至底栏右侧。",
+                        checked = config.hongguoTopBar && config.hongguoDetachedSearch,
+                        enabled = config.hongguoTopBar,
+                        onCheckedChange = {
+                            actions.setAppConfig(target.packageName, config.copy(hongguoDetachedSearch = it))
+                        },
+                    )
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MiuixEffectSlider("首页底栏折叠等待时长", config.hongguoCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(hongguoCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (target.key == "douyin") {
             item {
                 Card(Modifier.fillMaxWidth()) {
@@ -697,9 +732,26 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                         title = "液态玻璃顶栏",
                         summary = "四个频道使用胶囊顶栏，其他频道从更多菜单进入；关闭恢复原生顶栏。",
                         checked = config.douyinTopBar,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(douyinTopBar = it)) },
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(douyinTopBar = it, douyinDetachedSearch = it && config.douyinDetachedSearch)) },
                     )
-                    if (config.hiddenMask and (1 shl 2) == 0) {
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MiuixEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(douyinCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
+                    SwitchPreference(
+                        title = "底栏右侧独立搜索键",
+                        summary = "将顶栏搜索移到底栏右侧，发布键回到底栏。",
+                        checked = config.douyinDetachedSearch,
+                        enabled = config.douyinTopBar,
+                        onCheckedChange = {
+                            actions.setAppConfig(target.packageName, config.copy(douyinDetachedSearch = it, detachedPublish = !it && config.detachedPublish))
+                        },
+                    )
+                    if (!config.douyinDetachedSearch && config.hiddenMask and (1 shl 2) == 0) {
                         SwitchPreference(
                             title = "发布键独立到右侧",
                             summary = "关闭使用原布局；开启后四个页面在左，发布键独立在右，整体左右边距不变。",
@@ -781,8 +833,24 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                         title = "重构顶栏",
                         summary = "关闭后恢复小红书原生首页顶栏；底栏仍由应用列表中的开关控制。",
                         checked = config.xhsTopBar,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(xhsTopBar = it)) },
+                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(
+                            xhsTopBar = it, xhsDetachedSearch = it && config.xhsDetachedSearch,
+                        )) },
                     )
+                    Box {
+                        SwitchPreference(
+                            title = "独立搜索按键",
+                            summary = "在底栏右侧显示搜索按键。",
+                            checked = config.xhsTopBar && config.xhsDetachedSearch,
+                            enabled = config.xhsTopBar,
+                            onCheckedChange = { checked ->
+                                if (config.xhsTopBar) actions.setAppConfig(target.packageName, config.copy(xhsDetachedSearch = checked))
+                            },
+                        )
+                        if (!config.xhsTopBar) Box(Modifier.matchParentSize().clickable {
+                            android.widget.Toast.makeText(context, "请先开启重构顶栏开关", android.widget.Toast.LENGTH_SHORT).show()
+                        })
+                    }
                     SwitchPreference(
                         title = "取消首页信息流左右边距",
                         summary = "让关注、发现、同城的信息流贴近屏幕两侧，保留列间距。",
@@ -817,6 +885,7 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
             }
         }
         if (((target.key == "bilibili" || target.key == "xhs" || target.key == "zhihu") &&
+            (target.key != "xhs" || !config.xhsDetachedSearch) &&
             config.hiddenMask and (1 shl 2) == 0) ||
             (target.key == "xianyu" && config.hiddenMask and (1 shl 2) == 0) ||
             (target.key == "tieba" && config.isTiebaPublishVisible())) {
@@ -834,24 +903,6 @@ private fun MiuixAppOverride(target: TargetSpec, settings: ManagerSettings, padd
                             detachedPublish = checked,
                             bilibiliDetachedSearch = if (target.key == "bilibili" && checked) false else config.bilibiliDetachedSearch,
                         )) },
-                    )
-                }
-            }
-        }
-        if (target.key == "bilibili" || target.key == "bilibili_in") {
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    SwitchPreference(
-                        title = "顶部使用纯色渐变",
-                        summary = "默认开启：半透明白色或深灰色渐变，降低功耗；关闭后使用模糊渐变。",
-                        checked = config.bilibiliSolidTopGradient,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(bilibiliSolidTopGradient = it)) },
-                    )
-                    SwitchPreference(
-                        title = "底部使用纯色渐变",
-                        summary = "独立控制底部半透明白色或深灰色渐变。",
-                        checked = config.bilibiliBottomColorGradient,
-                        onCheckedChange = { actions.setAppConfig(target.packageName, config.copy(bilibiliBottomColorGradient = it)) },
                     )
                 }
             }
@@ -1231,50 +1282,14 @@ private fun MiuixEffectSlider(
 private fun MiuixSettings(settings: ManagerSettings, padding: PaddingValues, actions: UiActions) {
     MiuixList(padding) {
         item {
+            ManagerCardTitle("外观与布局", Modifier.padding(start = 18.dp, top = 2.dp))
+        }
+        item {
             Card(Modifier.fillMaxWidth(), allowTilt = false) {
-                SwitchPreference(
-                    title = "纯色模式",
-                    summary = "使用不透明纯色底栏；开启时暂时关闭液态玻璃。",
-                    checked = settings.solidBarEnabled,
-                    onCheckedChange = actions.setSolidBarEnabled,
-                )
-                SwitchPreference(
-                    title = "液态玻璃",
-                    summary = if (settings.liquidGlassEnabled) {
-                        "底栏与滑块启用液态玻璃；模块控件使用 iOS 样式。"
-                    } else {
-                        "关闭折射与按压放大，底栏保留模糊；模块控件使用 MIUIX 样式。"
-                    },
-                    checked = settings.liquidGlassEnabled,
-                    onCheckedChange = actions.setLiquidGlassEnabled,
-                )
-                SwitchPreference(
-                    title = "磨砂玻璃",
-                    summary = "仅使用模糊，不使用液态折射或不透明底色。",
-                    checked = settings.frostedGlassEnabled,
-                    onCheckedChange = actions.setFrostedGlassEnabled,
-                )
-                SwitchPreference(
-                    title = "姿态动态效果",
-                    summary = "随握持角度改变液态折射和阴影；关闭后使用静态效果。",
-                    checked = settings.glass.postureEffectsEnabled,
-                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(postureEffectsEnabled = it)) },
-                )
-                SwitchPreference(
-                    title = "简化切页动画",
-                    summary = "开启时滑块保持原尺寸平移并保留折射；关闭后恢复放大。冷切页等待不变。",
-                    checked = settings.glass.simplifyTabSwitch,
-                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(simplifyTabSwitch = it)) },
-                )
-                SwitchPreference(
-                    title = "滑块照亮效果",
-                    summary = "关闭后取消底栏滑块交互时的照亮和阴影。",
-                    checked = settings.glass.indicatorInteractionLightEnabled,
-                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(indicatorInteractionLightEnabled = it)) },
-                )
+                ManagerMaterialSettingsRow(settings, MiuixTheme.colorScheme.onSurface, actions::selectManagerMaterial)
                 SwitchPreference(
                     title = "描边",
-                    summary = "控制纯模糊/纯色底栏的反色描边，以及液态底栏的高光描边。",
+                    summary = "控制适配玻璃控件的边缘高光和细描边。",
                     checked = settings.outlineEnabled,
                     onCheckedChange = actions.setOutlineEnabled,
                 )
@@ -1295,6 +1310,37 @@ private fun MiuixSettings(settings: ManagerSettings, padding: PaddingValues, act
                     summary = "从系统壁纸提取颜色。",
                     checked = settings.dynamicColor,
                     onCheckedChange = actions.setDynamicColor,
+                )
+            }
+        }
+        item {
+            ManagerCardTitle("动画", Modifier.padding(start = 18.dp, top = 2.dp))
+        }
+        item {
+            Card(Modifier.fillMaxWidth(), allowTilt = false) {
+                SwitchPreference(
+                    title = "底栏自动折叠",
+                    summary = "适配应用可在滑动或停留时自动折叠底栏。",
+                    checked = settings.glass.feedScrollCollapse,
+                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(feedScrollCollapse = it)) },
+                )
+                SwitchPreference(
+                    title = "姿态动态效果",
+                    summary = "随握持角度改变液态折射和阴影；关闭后使用静态效果。",
+                    checked = settings.glass.postureEffectsEnabled,
+                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(postureEffectsEnabled = it)) },
+                )
+                SwitchPreference(
+                    title = "简化切页动画",
+                    summary = "开启时滑块保持原尺寸平移并保留折射；关闭后恢复放大。冷切页等待不变。",
+                    checked = settings.glass.simplifyTabSwitch,
+                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(simplifyTabSwitch = it)) },
+                )
+                SwitchPreference(
+                    title = "滑块照亮效果",
+                    summary = "关闭后取消底栏滑块交互时的照亮和阴影。",
+                    checked = settings.glass.indicatorInteractionLightEnabled,
+                    onCheckedChange = { actions.setGlassConfig(settings.glass.copy(indicatorInteractionLightEnabled = it)) },
                 )
             }
         }
@@ -1347,7 +1393,7 @@ private fun MiuixSettingsSlider(index: Int, settings: ManagerSettings, actions: 
         3 -> MiuixEffectSlider(
                     title = "底色透明度\n深浅色统一 · 100% 为完全透明",
                     value = (1f - settings.glass.lightAlpha) * 100f,
-                    range = 20f..100f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_BAR_TRANSPARENCY_PERCENT,
+                    range = 20f..100f, valueSuffix = "%", hapticTriggerValue = 100f,
                     onChange = { actions.setGlassConfig(settings.glass.copy(
                         lightAlpha = 1f - it / 100f, darkAlpha = 1f - it / 100f)) },
                 )
@@ -1355,7 +1401,7 @@ private fun MiuixSettingsSlider(index: Int, settings: ManagerSettings, actions: 
                     title = "模糊半径\n默认 0.0",
                     value = settings.glass.blurRadius,
                     range = 0f..16f,
-                    hapticTriggerValue = GlassConfig.DEFAULT_BLUR_RADIUS,
+                    hapticTriggerValue = 0f,
                     onChange = {
                         actions.setGlassConfig(settings.glass.copy(blurRadius = it))
                     },
@@ -1364,28 +1410,28 @@ private fun MiuixSettingsSlider(index: Int, settings: ManagerSettings, actions: 
                     title = "底栏高度\n50–64 dp",
                     value = settings.glass.barHeight,
                     range = GlassConfig.MIN_BAR_HEIGHT..GlassConfig.MAX_BAR_HEIGHT,
-                    hapticTriggerValue = GlassConfig.DEFAULT_BAR_HEIGHT,
+                    hapticTriggerValue = 56f,
                     onChange = {
                         actions.setGlassConfig(settings.glass.copy(barHeight = it))
                     },
                 )
         8 -> MiuixEffectSlider(
-            title = "高光透明度\n深浅色同时生效 · 默认 45% · 100% 隐藏高光",
+            title = "高光透明度\n深浅色同时生效 · 100% 隐藏高光",
             value = settings.glass.highlightTransparency * 100f,
-            range = 0f..100f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_HIGHLIGHT_TRANSPARENCY_PERCENT,
+            range = 0f..100f, valueSuffix = "%", hapticTriggerValue = 0f,
             onChange = { actions.setGlassConfig(settings.glass.copy(highlightTransparency = it / 100f)) },
         )
         7 -> MiuixEffectSlider(
-            title = "折射强度\n默认 120% · 100% 原有强度 · 最高 200% · 不影响桌面",
+            title = "折射强度\n100% 原有强度 · 最高 200% · 不影响桌面",
             value = settings.glass.refractionStrength,
-            range = 0f..200f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_REFRACTION_STRENGTH,
+            range = 0f..200f, valueSuffix = "%", hapticTriggerValue = 100f,
             onChange = { actions.setGlassConfig(settings.glass.copy(refractionStrength = it)) },
         )
         6 -> MiuixEffectSlider(
                     title = "高光描边强度\n适用于深浅色液态玻璃控件 · 默认 60%",
                     value = settings.glass.darkBarHighlightStrength * 100f,
                     range = 0f..170f,
-                    hapticTriggerValue = GlassConfig.DEFAULT_HIGHLIGHT_STRENGTH_PERCENT,
+                    hapticTriggerValue = 50f,
                     onChange = {
                         actions.setGlassConfig(settings.glass.copy(darkBarHighlightStrength = it / 100f))
                     },
@@ -1412,5 +1458,3 @@ private fun MiuixList(
         content = content,
     )
 }
-
-

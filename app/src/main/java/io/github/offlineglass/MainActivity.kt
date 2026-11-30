@@ -19,6 +19,11 @@ import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     private lateinit var settingsState: MutableState<ManagerSettings>
+
+    override fun onStop() {
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -107,6 +112,8 @@ class MainActivity : ComponentActivity() {
                 .putExtra(AppMasterSwitchReceiver.EXTRA_PACKAGE, packageName)
                 .addFlags(android.content.Intent.FLAG_INCLUDE_STOPPED_PACKAGES),
         )
+        // The launcher rebinds the overlay when its process exits. Keep the
+        // assistant out of the force-stopped package state so that can happen.
         targetRestartExecutor.execute {
             // Compatibility fallback for a target process started before the
             // self-stop receiver was introduced or registered.

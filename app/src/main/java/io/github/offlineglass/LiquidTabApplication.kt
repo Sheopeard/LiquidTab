@@ -8,5 +8,6 @@ class LiquidTabApplication : Application() {
         super.onCreate()
         ModernSettingsBridge.initialize(this)
         io.github.offlineglass.config.LocalSettings.applyFormalDefaultsOnce(this)
+        io.github.offlineglass.hook.adapters.apple_music.RetiredAppleMusicIconOverlay.schedule(this)
     }
 }

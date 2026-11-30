@@ -11,6 +11,8 @@
          via PackageManager; per-package entries drifted out of sync with
          AppCatalog before, so declare launcher visibility once for all apps. -->
     <queries>
+        <package android:name="com.android.calendar" />
+        <package android:name="com.mi.health" />
         <package android:name="com.ss.android.ugc.aweme" />
         <package android:name="com.zhiliaoapp.musically" />
         <intent>

@@ -54,6 +54,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import io.github.offlineglass.ui.ManagerMaterialText as Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -130,7 +131,7 @@ fun MaterialManager(
                 onBack = when {
                     selectedPage == ManagerPage.HOME && homeSubpage != ManagerHomeSubpage.NONE -> ({ homeSubpageName = ManagerHomeSubpage.NONE.name })
                     selectedPage == ManagerPage.APPS && entryTarget != null -> ({
-                        entryTargetKey = entryTargetKey?.substringBefore('/')?.takeIf { entryTargetKey?.contains('/') == true }
+                        entryTargetKey = entryTargetKey?.substringBefore('/')?.takeIf { it != entryTargetKey }
                     })
                     else -> null
                 },
@@ -422,7 +423,7 @@ private fun MaterialApps(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     BackHandler(enabled = entryTargetKey != null) {
-        onEntryTargetChange(entryTargetKey?.substringBefore('/')?.takeIf { entryTargetKey?.contains('/') == true })
+        onEntryTargetChange(entryTargetKey?.substringBefore('/')?.takeIf { it != entryTargetKey })
     }
     // Ordinary transitions for both toolbar and system back. Navigation's
     // predictive scene previously consumed system pop with a None transition.
@@ -444,9 +445,7 @@ private fun MaterialApps(
                 if (target != null) {
                     if (key == DouyinTopChannels.SETTINGS_ROUTE) MaterialDouyinTopChannels(target, settings, padding, actions)
                     else if (key == TikTokTopChannels.ROUTE) MaterialTikTokTopChannels(target, settings, padding, actions)
-                    else MaterialAppOverride(target, settings, padding, actions) {
-                        onEntryTargetChange(if (target.key == "tiktok") TikTokTopChannels.ROUTE else DouyinTopChannels.SETTINGS_ROUTE)
-                    }
+                    else MaterialAppOverride(target, settings, padding, actions, onEntryTargetChange)
                 }
             }
         }
@@ -464,7 +463,7 @@ private fun MaterialAppList(
 ) {
     val targets = remember(query, settings.appEnabled, settings.installedPackages) {
         AppCatalog.uiTargets.filter {
-            (it.alwaysShowInManager || it.packageName in settings.installedPackages) &&
+            io.github.offlineglass.targets.XiaomiSystemTargets.isVisibleInManager(it, settings.installedPackages) &&
                 (query.isBlank() || it.displayName.contains(query, true) || it.packageName.contains(query, true))
         }.sortedBy { settings.appEnabled[it.packageName] == false }
     }
@@ -512,11 +511,11 @@ private fun MaterialAppList(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                            Icon(
-                                Icons.Filled.ChevronRight,
-                                "打开底栏入口设置",
-                                modifier = Modifier.clickable { onEntryTargetChange(target.key) },
-                            )
+                        Icon(
+                            Icons.Filled.ChevronRight,
+                            "打开底栏入口设置",
+                            modifier = Modifier.clickable { onEntryTargetChange(target.key) },
+                        )
                         Switch(
                             checked = settings.appEnabled[target.packageName] != false,
                             onCheckedChange = { actions.setAppEnabled(target.packageName, it) },
@@ -653,7 +652,7 @@ private fun MaterialTikTokTopChannels(target: TargetSpec, settings: ManagerSetti
 
 @Composable
 private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, padding: PaddingValues, actions: UiActions,
-    onTopChannels: () -> Unit) {
+    onNavigate: (String) -> Unit) {
     val context = LocalContext.current
     val config = settings.appConfigs[target.packageName] ?: settings.glass
     val labels = if (target.key == "spotify") emptyList() else entryLabels(target.key, settings)
@@ -667,6 +666,15 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (target.key == "apple_music" || target.key == "apple_classical") {
+            item {
+                Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                    MaterialSwitchRow("经典玫红", "将应用强调色切换为 #FA2D48。", config.appleMusicClassicAccent) {
+                        actions.setAppConfig(target.packageName, config.copy(appleMusicClassicAccent = it))
+                    }
+                }
+            }
+        }
         if (target.key == "wechat") {
             item {
                 Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
@@ -703,18 +711,17 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                 }
             }
         }
-        if (target.key == "x") {
-            item {
-                Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                    MaterialSwitchRow("自动隐藏底栏", "开启：信息流上滑收起、下滑展开，跟随原生节奏；关闭：滚动时底栏与发布键始终显示。帖子详情页仍会隐藏。", config.xAutoHideBar) {
-                        actions.setAppConfig(target.packageName, config.copy(xAutoHideBar = it))
-                    }
-                }
-            }
-        }
         if (target.key == "tiktok") {
             item {
                 Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MaterialEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(douyinCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
                     MaterialSwitchRow("液态玻璃顶栏", "保留原生频道和点击操作，使用胶囊顶栏与完整频道菜单。", config.tiktokTopBar) {
                         actions.setAppConfig(target.packageName, config.copy(tiktokTopBar = it))
                     }
@@ -729,13 +736,46 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                 }
             }
         }
+        if (target.key == "hongguo") {
+            item {
+                Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
+                    MaterialSwitchRow("重构顶栏", "开启后在顶栏显示全部频道。关闭后恢复红果原生顶栏。",
+                        config.hongguoTopBar) {
+                        actions.setAppConfig(target.packageName, config.copy(hongguoTopBar = it))
+                    }
+                    MaterialSwitchRow("底栏右侧独立搜索键", "将顶栏搜索移至底栏右侧。",
+                        config.hongguoTopBar && config.hongguoDetachedSearch, enabled = config.hongguoTopBar) {
+                        actions.setAppConfig(target.packageName, config.copy(hongguoDetachedSearch = it))
+                    }
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MaterialEffectSlider("首页底栏折叠等待时长", config.hongguoCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(hongguoCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (target.key == "douyin") {
             item {
                 Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
                     MaterialSwitchRow("液态玻璃顶栏", "四个频道使用胶囊顶栏，其他频道从更多菜单进入；关闭恢复原生顶栏。", config.douyinTopBar) {
-                        actions.setAppConfig(target.packageName, config.copy(douyinTopBar = it))
+                        actions.setAppConfig(target.packageName, config.copy(douyinTopBar = it, douyinDetachedSearch = it && config.douyinDetachedSearch))
                     }
-                    if (config.hiddenMask and (1 shl 2) == 0) {
+                    if (config.feedScrollCollapse) {
+                        ManagerSliderGroup {
+                            MaterialEffectSlider("底栏折叠等待时长", config.douyinCollapseSeconds.toFloat(),
+                                15f..120f, valueSuffix = " 秒") {
+                                actions.setAppConfig(target.packageName, config.copy(douyinCollapseSeconds = kotlin.math.round(it).toInt()))
+                            }
+                        }
+                    }
+                    MaterialSwitchRow("底栏右侧独立搜索键", "将顶栏搜索移到底栏右侧，发布键回到底栏。", config.douyinDetachedSearch, enabled = config.douyinTopBar) {
+                        actions.setAppConfig(target.packageName, config.copy(douyinDetachedSearch = it, detachedPublish = !it && config.detachedPublish))
+                    }
+                    if (!config.douyinDetachedSearch && config.hiddenMask and (1 shl 2) == 0) {
                         MaterialSwitchRow("发布键独立到右侧", "关闭使用原布局；开启后四个页面在左，发布键独立在右，整体左右边距不变。", config.detachedPublish) {
                             actions.setAppConfig(target.packageName, config.copy(detachedPublish = it))
                         }
@@ -800,7 +840,18 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
             item {
                 Card(shape = MaterialTheme.shapes.extraLarge) {
                     MaterialSwitchRow("重构顶栏", "关闭后恢复小红书原生首页顶栏；底栏仍由应用列表中的开关控制。", config.xhsTopBar) {
-                        actions.setAppConfig(target.packageName, config.copy(xhsTopBar = it))
+                        actions.setAppConfig(target.packageName, config.copy(
+                            xhsTopBar = it, xhsDetachedSearch = it && config.xhsDetachedSearch,
+                        ))
+                    }
+                    Box {
+                        MaterialSwitchRow("独立搜索按键", "在底栏右侧显示搜索按键。",
+                            config.xhsTopBar && config.xhsDetachedSearch, enabled = config.xhsTopBar) { checked ->
+                            if (config.xhsTopBar) actions.setAppConfig(target.packageName, config.copy(xhsDetachedSearch = checked))
+                        }
+                        if (!config.xhsTopBar) Box(Modifier.matchParentSize().clickable {
+                            android.widget.Toast.makeText(context, "请先开启重构顶栏开关", android.widget.Toast.LENGTH_SHORT).show()
+                        })
                     }
                     MaterialSwitchRow("取消首页信息流左右边距", "让关注、发现、同城的信息流贴近屏幕两侧，保留列间距。", config.xhsEdgeToEdgeFeed) {
                         actions.setAppConfig(target.packageName, config.copy(xhsEdgeToEdgeFeed = it))
@@ -827,6 +878,7 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
             }
         }
         if (((target.key == "bilibili" || target.key == "xhs" || target.key == "zhihu") &&
+            (target.key != "xhs" || !config.xhsDetachedSearch) &&
             config.hiddenMask and (1 shl 2) == 0) ||
             (target.key == "xianyu" && config.hiddenMask and (1 shl 2) == 0) ||
             (target.key == "tieba" && config.isTiebaPublishVisible())) {
@@ -842,18 +894,6 @@ private fun MaterialAppOverride(target: TargetSpec, settings: ManagerSettings, p
                             detachedPublish = checked,
                             bilibiliDetachedSearch = if (target.key == "bilibili" && checked) false else config.bilibiliDetachedSearch,
                         ))
-                    }
-                }
-            }
-        }
-        if (target.key == "bilibili" || target.key == "bilibili_in") {
-            item {
-                Card(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
-                    MaterialSwitchRow("顶部使用纯色渐变", "默认开启：半透明白色或深灰色渐变，降低功耗；关闭后使用模糊渐变。", config.bilibiliSolidTopGradient) {
-                        actions.setAppConfig(target.packageName, config.copy(bilibiliSolidTopGradient = it))
-                    }
-                    MaterialSwitchRow("底部使用纯色渐变", "独立控制底部半透明白色或深灰色渐变。", config.bilibiliBottomColorGradient) {
-                        actions.setAppConfig(target.packageName, config.copy(bilibiliBottomColorGradient = it))
                     }
                 }
             }
@@ -1185,29 +1225,45 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            Text("外观与布局", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium)
+        }
+        item {
+            Card(shape = managerMaterialShape()) {
+                Column {
+                    ManagerMaterialSettingsRow(settings, MaterialTheme.colorScheme.onSurface, actions::selectManagerMaterial)
+                    MaterialSwitchRow(
+                        title = "描边",
+                        summary = "控制适配玻璃控件的边缘高光和细描边。",
+                        checked = settings.outlineEnabled,
+                        onChecked = actions.setOutlineEnabled,
+                    )
+                    MaterialSwitchRow(
+                        title = "底栏无字模式",
+                        summary = "有图标和文字的底栏只显示图标，并垂直居中。",
+                        checked = settings.glass.bottomBarIconOnly,
+                        onChecked = { actions.setGlassConfig(settings.glass.copy(bottomBarIconOnly = it)) },
+                    )
+                    MaterialSwitchRow(
+                        title = "使用经典导航键",
+                        summary = "开启后，底栏与屏幕底部的间距增至默认值的两倍。",
+                        checked = settings.glass.classicNavigation,
+                        onChecked = { actions.setGlassConfig(settings.glass.copy(classicNavigation = it)) },
+                    )
+                    MaterialSwitchRow("动态配色", "从系统壁纸提取颜色。", settings.dynamicColor, onChecked = actions.setDynamicColor)
+                }
+            }
+        }
+        item {
+            Text("动画", Modifier.padding(start = 16.dp, top = 2.dp), style = MaterialTheme.typography.titleMedium)
+        }
+        item {
             Card(shape = MaterialTheme.shapes.extraLarge) {
                 Column {
                     MaterialSwitchRow(
-                        title = "纯色模式",
-                        summary = "使用不透明纯色底栏；开启时暂时关闭液态玻璃。",
-                        checked = settings.solidBarEnabled,
-                        onChecked = actions.setSolidBarEnabled,
-                    )
-                    MaterialSwitchRow(
-                        title = "液态玻璃",
-                        summary = if (settings.liquidGlassEnabled) {
-                        "底栏与滑块启用液态玻璃；模块控件使用 iOS 样式。"
-                        } else {
-                        "关闭折射与按压放大，底栏保留模糊；模块控件使用 MIUIX 样式。"
-                        },
-                        checked = settings.liquidGlassEnabled,
-                        onChecked = actions.setLiquidGlassEnabled,
-                    )
-                    MaterialSwitchRow(
-                        title = "磨砂玻璃",
-                        summary = "仅使用模糊，不使用液态折射或不透明底色。",
-                        checked = settings.frostedGlassEnabled,
-                        onChecked = actions.setFrostedGlassEnabled,
+                        title = "底栏自动折叠",
+                        summary = "适配应用可在滑动或停留时自动折叠底栏。",
+                        checked = settings.glass.feedScrollCollapse,
+                        onChecked = { actions.setGlassConfig(settings.glass.copy(feedScrollCollapse = it)) },
                     )
                     MaterialSwitchRow(
                         title = "姿态动态效果",
@@ -1227,25 +1283,6 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                         checked = settings.glass.indicatorInteractionLightEnabled,
                         onChecked = { actions.setGlassConfig(settings.glass.copy(indicatorInteractionLightEnabled = it)) },
                     )
-                    MaterialSwitchRow(
-                        title = "描边",
-                        summary = "控制纯模糊/纯色底栏的反色描边，以及液态底栏的高光描边。",
-                        checked = settings.outlineEnabled,
-                        onChecked = actions.setOutlineEnabled,
-                    )
-                    MaterialSwitchRow(
-                        title = "底栏无字模式",
-                        summary = "有图标和文字的底栏只显示图标，并垂直居中。",
-                        checked = settings.glass.bottomBarIconOnly,
-                        onChecked = { actions.setGlassConfig(settings.glass.copy(bottomBarIconOnly = it)) },
-                    )
-                    MaterialSwitchRow(
-                        title = "使用经典导航键",
-                        summary = "开启后，底栏与屏幕底部的间距增至默认值的两倍。",
-                        checked = settings.glass.classicNavigation,
-                        onChecked = { actions.setGlassConfig(settings.glass.copy(classicNavigation = it)) },
-                    )
-                    MaterialSwitchRow("动态配色", "从系统壁纸提取颜色。", settings.dynamicColor, onChecked = actions.setDynamicColor)
                 }
             }
         }
@@ -1276,9 +1313,9 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                     }
                     if (settings.liquidGlassEnabled && !settings.solidBarEnabled) {
                         MaterialEffectSlider(
-                            title = "折射强度\n默认 120% · 100% 原有强度 · 最高 200% · 不影响桌面",
+                            title = "折射强度\n100% 原有强度 · 最高 200% · 不影响桌面",
                             value = settings.glass.refractionStrength,
-                            range = 0f..200f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_REFRACTION_STRENGTH,
+                            range = 0f..200f, valueSuffix = "%", hapticTriggerValue = 100f,
                             onChange = { actions.setGlassConfig(settings.glass.copy(refractionStrength = it)) },
                         )
                     }
@@ -1286,7 +1323,7 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                         MaterialEffectSlider(
                             title = "底色透明度\n深浅色统一 · 100% 为完全透明",
                             value = (1f - settings.glass.lightAlpha) * 100f,
-                            range = 20f..100f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_BAR_TRANSPARENCY_PERCENT,
+                            range = 20f..100f, valueSuffix = "%", hapticTriggerValue = 100f,
                             onChange = { actions.setGlassConfig(settings.glass.copy(
                                 lightAlpha = 1f - it / 100f, darkAlpha = 1f - it / 100f)) },
                         )
@@ -1294,7 +1331,7 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                             title = "模糊半径\n默认 0.0",
                             value = settings.glass.blurRadius,
                             range = 0f..16f,
-                            hapticTriggerValue = GlassConfig.DEFAULT_BLUR_RADIUS,
+                            hapticTriggerValue = 0f,
                             onChange = {
                                 actions.setGlassConfig(settings.glass.copy(blurRadius = it))
                             },
@@ -1304,7 +1341,7 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                         title = "底栏高度\n50–64 dp",
                         value = settings.glass.barHeight,
                         range = GlassConfig.MIN_BAR_HEIGHT..GlassConfig.MAX_BAR_HEIGHT,
-                        hapticTriggerValue = GlassConfig.DEFAULT_BAR_HEIGHT,
+                        hapticTriggerValue = 56f,
                         onChange = {
                             actions.setGlassConfig(settings.glass.copy(barHeight = it))
                         },
@@ -1314,15 +1351,15 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
                             title = "高光描边强度\n适用于深浅色液态玻璃控件 · 默认 60%",
                             value = settings.glass.darkBarHighlightStrength * 100f,
                             range = 0f..170f,
-                            hapticTriggerValue = GlassConfig.DEFAULT_HIGHLIGHT_STRENGTH_PERCENT,
+                            hapticTriggerValue = 50f,
                             onChange = {
                                 actions.setGlassConfig(settings.glass.copy(darkBarHighlightStrength = it / 100f))
                             },
                         )
                         if (settings.liquidGlassEnabled) MaterialEffectSlider(
-                            title = "高光透明度\n深浅色同时生效 · 默认 45% · 100% 隐藏高光",
+                            title = "高光透明度\n深浅色同时生效 · 100% 隐藏高光",
                             value = settings.glass.highlightTransparency * 100f,
-                            range = 0f..100f, valueSuffix = "%", hapticTriggerValue = GlassConfig.DEFAULT_HIGHLIGHT_TRANSPARENCY_PERCENT,
+                            range = 0f..100f, valueSuffix = "%", hapticTriggerValue = 0f,
                             onChange = { actions.setGlassConfig(settings.glass.copy(highlightTransparency = it / 100f)) },
                         )
                     }
@@ -1331,5 +1368,3 @@ private fun MaterialSettings(settings: ManagerSettings, padding: PaddingValues, 
         }
     }
 }
-
-

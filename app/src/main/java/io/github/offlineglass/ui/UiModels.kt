@@ -10,6 +10,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.offlineglass.config.ColorMode
 import io.github.offlineglass.config.GlassConfig
+import io.github.offlineglass.config.ManagerSettings
 import io.github.offlineglass.config.UiMode
 import io.github.offlineglass.targets.TargetSpecRegistry
 
@@ -100,3 +101,21 @@ internal val miMarketTabToggles = listOf(
         summary = "同步应用商店「底栏页面管理」中的小游戏开关",
     ),
 )
+
+internal val managerMaterialItems = listOf("纯色", "磨砂玻璃", "液态玻璃")
+
+internal val ManagerSettings.managerMaterialIndex: Int
+    get() = when {
+        solidBarEnabled -> 0
+        liquidGlassEnabled -> 2
+        frostedGlassEnabled -> 1
+        else -> -1
+    }
+
+internal fun UiActions.selectManagerMaterial(index: Int) {
+    when (index) {
+        0 -> setSolidBarEnabled(true)
+        1 -> setFrostedGlassEnabled(true)
+        2 -> setLiquidGlassEnabled(true)
+    }
+}
