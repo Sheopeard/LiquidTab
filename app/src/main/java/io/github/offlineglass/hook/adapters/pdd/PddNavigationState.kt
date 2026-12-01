@@ -18,6 +18,7 @@ import android.widget.TextView
 import android.os.SystemClock
 import io.github.offlineglass.hook.GlassHostLayout
 import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
+import io.github.offlineglass.hook.adapters.AdapterOwnedOverlay
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import kotlin.math.max
 import kotlin.math.min
@@ -229,6 +230,40 @@ internal class PddNavigationState : AppNavigationState {
 
     override fun retainNavigationWhenNativeRowHidden(selectedIndex: Int): Boolean =
         selectedIndex == HOME_INDEX
+
+    override fun hostPageAllowsNavigation(host: GlassHostLayout, root: View?): Boolean =
+        !isCoveredByFullscreenSibling(host)
+
+    override fun skipNavigationExitAnimation(root: View?): Boolean =
+        activeHost?.let(::isCoveredByFullscreenSibling) == true
+
+    private fun isCoveredByFullscreenSibling(host: GlassHostLayout): Boolean {
+        val hostParent = host.parent as? ViewGroup ?: return false
+        val mainFrameChild = shell?.frame?.takeIf { it.parent === hostParent } ?: run {
+            var cursor: View? = host.adapterNavigationSource
+            while (cursor != null && cursor.parent !== hostParent) {
+                cursor = cursor.parent as? View
+            }
+            cursor
+        } ?: return false
+        val mainFrameIndex = hostParent.indexOfChild(mainFrameChild)
+        if (mainFrameIndex < 0) return false
+        val minWidth = (hostParent.width * 0.85f).toInt()
+        val minHeight = (hostParent.height * 0.70f).toInt()
+        for (index in (mainFrameIndex + 1) until hostParent.childCount) {
+            val child = hostParent.getChildAt(index)
+            if (child === host || child is AdapterOwnedOverlay || child !is ViewGroup) continue
+            if (child.childCount > 0 &&
+                child.visibility == View.VISIBLE &&
+                child.alpha > 0.05f &&
+                child.width >= minWidth &&
+                child.height >= minHeight
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     override fun suppressNativeChrome(source: ViewGroup?) {
         val host = activeHost ?: return
