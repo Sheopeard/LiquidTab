@@ -31,8 +31,8 @@ android {
         applicationId = "com.sheopeard.liquidtab"
         minSdk = 35
         targetSdk = 37
-        versionCode = 228
-        versionName = "2.2.01"
+        versionCode = 229
+        versionName = "2.2.02"
         buildConfigField("Boolean", "BETA_BUILD", "false")
 
         vectorDrawables.useSupportLibrary = true
