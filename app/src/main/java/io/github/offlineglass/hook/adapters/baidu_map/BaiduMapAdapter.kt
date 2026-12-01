@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +19,9 @@ import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.OpticalCaptureGeometry
 import io.github.offlineglass.hook.adapters.TargetAdapter
 import io.github.offlineglass.targets.TargetSpec
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.util.WeakHashMap
 
 /** Baidu Map bottom bar adaptation with Meituan-style detached circular AI button. */
@@ -206,8 +210,7 @@ internal object BaiduMapAdapter : TargetAdapter {
     }
 
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
-        clearUfoChrome(navigation)
-        navigation.post { clearUfoChrome(navigation) }
+        clearUfoChrome(navigation, expandHome = false)
     }
 
     internal fun clearUfoChrome(root: ViewGroup, expandHome: Boolean = true) {
@@ -226,8 +229,11 @@ internal object BaiduMapAdapter : TargetAdapter {
     internal fun expandTabPagesFullBleed(
         navigation: ViewGroup,
         isNonHomeSelected: Boolean,
+        barClearancePx: Int = 0,
         savedMargins: WeakHashMap<View, Int>? = null,
         savedPaddings: WeakHashMap<View, Int>? = null,
+        trackedSheets: WeakHashMap<View, Boolean>? = null,
+        cachedSheets: WeakHashMap<View, WeakReference<View>>? = null,
     ) {
         findTabPageContainer(navigation)?.let { tabContainer ->
             if (isNonHomeSelected && tabContainer.paddingBottom > 0) {
@@ -243,8 +249,19 @@ internal object BaiduMapAdapter : TargetAdapter {
                 val child = tabContainer.getChildAt(i)
                 clearBottomInset(child, savedMargins, savedPaddings)
                 findSurroundMap(child)?.let { surroundMap ->
-                    clearBottomInset(surroundMap, savedMargins, savedPaddings)
+                    adjustSurroundMapBottomMargin(
+                        surroundMap,
+                        barClearancePx,
+                        savedMargins,
+                        savedPaddings,
+                    )
                 }
+                adjustNearbyBottomSheet(
+                    child,
+                    barClearancePx,
+                    trackedSheets,
+                    cachedSheets,
+                )
             }
         }
         findHomePanelContainer(navigation)?.let { homePanelContainer ->
@@ -289,18 +306,231 @@ internal object BaiduMapAdapter : TargetAdapter {
         return if (targetId != 0) root.findViewById<View>(targetId) as? ViewGroup else null
     }
 
+    private fun isSurroundMapView(view: View): Boolean =
+        view.javaClass.simpleName == "SurroundMapLayout" ||
+            ((view.id ushr 24) != 0 && AdapterNavigationSearch.resourceEntryName(view) == "surround_map")
+
     private fun findSurroundMap(root: View): View? {
-        if (AdapterNavigationSearch.resourceEntryName(root) == "surround_map" ||
-            root.javaClass.simpleName == "SurroundMapLayout"
-        ) return root
+        if (isSurroundMapView(root)) return root
         val group = root as? ViewGroup ?: return null
         for (i in 0 until group.childCount) {
             val child = group.getChildAt(i)
-            if (AdapterNavigationSearch.resourceEntryName(child) == "surround_map" ||
-                child.javaClass.simpleName == "SurroundMapLayout"
-            ) return child
+            if (isSurroundMapView(child)) return child
         }
         return null
+    }
+
+    private const val BM_BOTTOM_SHEET_CLASS = "com.baidu.baidumaps.talos.view.scroll.BMBottomSheet"
+    private const val BM_BOTTOM_SHEET_BEHAVIOR_CLASS =
+        "com.baidu.baidumaps.talos.view.scroll.BMBottomSheetBehavior"
+    private const val SHEET_STATE_TOP = 3
+    private const val SHEET_STATE_MIDDLE = 5
+    private const val SHEET_STATE_BOTTOM = 6
+
+    private data class SheetReflection(
+        val getBottomHeight: Method,
+        val getCurrentState: Method,
+        val behaviorField: Field,
+        val behaviorDField: Field,
+        val behaviorEField: Field,
+        val behaviorFField: Field,
+        val behaviorGField: Field,
+        val behaviorHField: Field,
+        val behaviorIField: Field,
+        val behaviorJField: Field,
+    )
+
+    @Volatile
+    private var cachedSheetReflection: Pair<Class<*>, SheetReflection>? = null
+    private val verifiedBehaviors = WeakHashMap<Any, Boolean>()
+
+    private fun resolveSheetReflection(sheet: View): SheetReflection? {
+        val cls = sheet.javaClass
+        cachedSheetReflection?.let { (cachedCls, methods) ->
+            if (cachedCls === cls) return methods
+        }
+        return runCatching {
+            val behaviorField = cls.declaredFields.firstOrNull {
+                it.type.name == BM_BOTTOM_SHEET_BEHAVIOR_CLASS
+            }?.apply { isAccessible = true } ?: return null
+            val behaviorCls = behaviorField.type
+            fun intField(name: String): Field =
+                behaviorCls.getDeclaredField(name).apply { isAccessible = true }
+            val methods = SheetReflection(
+                getBottomHeight = cls.getMethod("getBottomHeight"),
+                getCurrentState = cls.getMethod("getCurrentState"),
+                behaviorField = behaviorField,
+                behaviorDField = intField("d"),
+                behaviorEField = intField("e"),
+                behaviorFField = intField("f"),
+                behaviorGField = intField("g"),
+                behaviorHField = intField("h"),
+                behaviorIField = intField("i"),
+                behaviorJField = intField("j"),
+            )
+            cachedSheetReflection = cls to methods
+            methods
+        }.getOrNull()
+    }
+
+    private fun isDescendantOf(view: View, ancestor: View): Boolean {
+        var parent: Any? = view.parent
+        while (parent is View) {
+            if (parent === ancestor) return true
+            parent = parent.parent
+        }
+        return false
+    }
+
+    private fun findNearbyBottomSheet(
+        tabChild: View,
+        cachedSheets: WeakHashMap<View, WeakReference<View>>?,
+    ): View? {
+        val cached = cachedSheets?.get(tabChild)?.get()
+        if (cached != null && cached.isAttachedToWindow && isDescendantOf(cached, tabChild)) {
+            return cached
+        }
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.addLast(tabChild to 0)
+        while (queue.isNotEmpty()) {
+            val (view, depth) = queue.removeFirst()
+            if (view.javaClass.name == BM_BOTTOM_SHEET_CLASS) {
+                cachedSheets?.put(tabChild, WeakReference(view))
+                return view
+            }
+            if (depth >= 10 || view !is ViewGroup) continue
+            for (i in 0 until view.childCount) {
+                queue.addLast(view.getChildAt(i) to (depth + 1))
+            }
+        }
+        return null
+    }
+
+    private fun applySheetOffsets(
+        reflection: SheetReflection,
+        behavior: Any,
+        parentH: Int,
+        childH: Int,
+        bottomH: Int,
+    ): Int {
+        val newG = (parentH - bottomH).coerceAtLeast(0)
+        val newH = (newG - childH).coerceAtLeast(0)
+        val d = reflection.behaviorDField.getInt(behavior)
+        val e = reflection.behaviorEField.getInt(behavior)
+        val newI = maxOf(newG - e, newH)
+        val newJ = maxOf(newI - d, newH)
+        reflection.behaviorFField.setInt(behavior, bottomH)
+        reflection.behaviorGField.setInt(behavior, newG)
+        reflection.behaviorHField.setInt(behavior, newH)
+        reflection.behaviorIField.setInt(behavior, newI)
+        reflection.behaviorJField.setInt(behavior, newJ)
+        return newG
+    }
+
+    private fun adjustNearbyBottomSheet(
+        tabChild: View,
+        barClearancePx: Int,
+        trackedSheets: WeakHashMap<View, Boolean>?,
+        cachedSheets: WeakHashMap<View, WeakReference<View>>?,
+    ) {
+        if (barClearancePx <= 0) return
+        val sheet = findNearbyBottomSheet(tabChild, cachedSheets) as? ViewGroup ?: return
+        val parentH = sheet.height
+        val child = sheet.getChildAt(0) ?: return
+        val childH = child.height
+        if (parentH <= 0 || childH <= 0) return
+        val reflection = resolveSheetReflection(sheet) ?: return
+        runCatching {
+            val curState = (reflection.getCurrentState.invoke(sheet) as? Int) ?: return
+            if (curState != SHEET_STATE_TOP &&
+                curState != SHEET_STATE_MIDDLE &&
+                curState != SHEET_STATE_BOTTOM
+            ) return
+            val originalH = (reflection.getBottomHeight.invoke(sheet) as? Int) ?: return
+            if (originalH <= 0) return
+            val behavior = reflection.behaviorField.get(sheet) ?: return
+            val currentF = reflection.behaviorFField.getInt(behavior)
+            val currentG = reflection.behaviorGField.getInt(behavior)
+            if (verifiedBehaviors[behavior] != true) {
+                val expectedOrigG = (parentH - originalH).coerceAtLeast(0)
+                if (currentF != originalH || (currentG != 0 && currentG != expectedOrigG)) return
+                verifiedBehaviors[behavior] = true
+            }
+            val density = sheet.resources.displayMetrics.density
+            val targetH = if (originalH > (70f * density).toInt()) {
+                originalH + barClearancePx
+            } else {
+                maxOf(originalH, barClearancePx + (16f * density).toInt())
+            }
+            val expectedNewG = (parentH - targetH).coerceAtLeast(0)
+            if (currentF != targetH || currentG != expectedNewG) {
+                val newG = applySheetOffsets(reflection, behavior, parentH, childH, targetH)
+                if (curState == SHEET_STATE_BOTTOM) {
+                    val dy = newG - child.top
+                    if (dy != 0) child.offsetTopAndBottom(dy)
+                }
+                trackedSheets?.put(sheet, true)
+                Log.i(
+                    "OfflineGlass",
+                    "BaiduMap sheet bottomHeight adjusted: orig=$originalH curF=$currentF target=$targetH newG=$newG clearance=$barClearancePx state=$curState",
+                )
+            }
+        }
+    }
+
+    internal fun restoreBottomSheetHeight(sheet: View) {
+        val sheetGroup = sheet as? ViewGroup ?: return
+        if (!sheetGroup.isAttachedToWindow) return
+        val parentH = sheetGroup.height
+        val child = sheetGroup.getChildAt(0) ?: return
+        val childH = child.height
+        if (parentH <= 0 || childH <= 0) return
+        val reflection = resolveSheetReflection(sheetGroup) ?: return
+        runCatching {
+            val originalH = (reflection.getBottomHeight.invoke(sheetGroup) as? Int) ?: return
+            if (originalH <= 0) return
+            val behavior = reflection.behaviorField.get(sheetGroup) ?: return
+            if (verifiedBehaviors[behavior] == true) {
+                val curF = reflection.behaviorFField.getInt(behavior)
+                val curG = reflection.behaviorGField.getInt(behavior)
+                val expectedOrigG = (parentH - originalH).coerceAtLeast(0)
+                if (curF != originalH || curG != expectedOrigG) {
+                    val restoredG = applySheetOffsets(reflection, behavior, parentH, childH, originalH)
+                    val curState = (reflection.getCurrentState.invoke(sheetGroup) as? Int) ?: return
+                    if (curState == SHEET_STATE_BOTTOM) {
+                        val dy = restoredG - child.top
+                        if (dy != 0) child.offsetTopAndBottom(dy)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun adjustSurroundMapBottomMargin(
+        surroundMap: View,
+        barClearancePx: Int,
+        savedMargins: WeakHashMap<View, Int>?,
+        savedPaddings: WeakHashMap<View, Int>?,
+    ) {
+        if (barClearancePx <= 0) return
+        val lp = surroundMap.layoutParams as? ViewGroup.MarginLayoutParams
+        if (lp != null) {
+            savedMargins?.putIfAbsent(surroundMap, lp.bottomMargin)
+            val targetMargin = barClearancePx
+            if (lp.bottomMargin != targetMargin) {
+                lp.bottomMargin = targetMargin
+                surroundMap.layoutParams = lp
+            }
+        }
+        if (surroundMap.paddingBottom != 0) {
+            savedPaddings?.putIfAbsent(surroundMap, surroundMap.paddingBottom)
+            surroundMap.setPadding(
+                surroundMap.paddingLeft,
+                surroundMap.paddingTop,
+                surroundMap.paddingRight,
+                0,
+            )
+        }
     }
 
     private fun clearBottomInset(

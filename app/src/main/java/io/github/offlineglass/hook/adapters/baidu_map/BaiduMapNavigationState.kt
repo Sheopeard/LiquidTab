@@ -69,6 +69,8 @@ internal class BaiduMapNavigationState(
 
     private val savedNearbyMargins = WeakHashMap<View, Int>()
     private val savedNearbyPaddings = WeakHashMap<View, Int>()
+    private val trackedSurroundSheets = WeakHashMap<View, Boolean>()
+    private val cachedSurroundSheets = WeakHashMap<View, java.lang.ref.WeakReference<View>>()
 
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val orbPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -117,8 +119,11 @@ internal class BaiduMapNavigationState(
                 BaiduMapAdapter.expandTabPagesFullBleed(
                     source,
                     isNonHomeSelected = (glass.adapterSelectedIndex != 0),
+                    barClearancePx = barClearancePx(glass),
                     savedMargins = savedNearbyMargins,
                     savedPaddings = savedNearbyPaddings,
+                    trackedSheets = trackedSurroundSheets,
+                    cachedSheets = cachedSurroundSheets,
                 )
             }
         }
@@ -310,8 +315,11 @@ internal class BaiduMapNavigationState(
                 BaiduMapAdapter.expandTabPagesFullBleed(
                     source,
                     isNonHomeSelected = (selected != 0),
+                    barClearancePx = this.host?.let(::barClearancePx) ?: 0,
                     savedMargins = savedNearbyMargins,
                     savedPaddings = savedNearbyPaddings,
+                    trackedSheets = trackedSurroundSheets,
+                    cachedSheets = cachedSurroundSheets,
                 )
             }
         }
@@ -817,6 +825,19 @@ internal class BaiduMapNavigationState(
         return trimmed
     }
 
+    private fun barClearancePx(glass: GlassHostLayout): Int {
+        val lp = glass.layoutParams as? ViewGroup.MarginLayoutParams
+        val barHeight = if (glass.height > 0) glass.height else lp?.height?.takeIf { it > 0 } ?: 0
+        if (barHeight <= 0) return 0
+        val parent = glass.parent as? View
+        if (parent != null && parent.height > 0 && glass.top > 0) {
+            val clearance = parent.height - glass.top
+            if (clearance in barHeight..parent.height / 2) return clearance
+        }
+        val bottomMargin = lp?.bottomMargin ?: 0
+        return (barHeight + bottomMargin).coerceAtLeast(0)
+    }
+
     private fun restoreNearbyInsets() {
         savedNearbyMargins.forEach { (view, margin) ->
             if (view.isAttachedToWindow) {
@@ -834,6 +855,11 @@ internal class BaiduMapNavigationState(
             }
         }
         savedNearbyPaddings.clear()
+        trackedSurroundSheets.keys.forEach { sheet ->
+            BaiduMapAdapter.restoreBottomSheetHeight(sheet)
+        }
+        trackedSurroundSheets.clear()
+        cachedSurroundSheets.clear()
     }
 
     override fun onHostDetached() {
