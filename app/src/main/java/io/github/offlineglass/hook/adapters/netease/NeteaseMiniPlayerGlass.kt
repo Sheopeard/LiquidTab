@@ -13,7 +13,7 @@ import android.graphics.RuntimeShader
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.BloomTiltTracker
-import io.github.offlineglass.hook.setBottomBarSquircle
+import io.github.offlineglass.hook.adapters.setGlasmioContour
 import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.cos
@@ -251,7 +251,6 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
     private var radiusPercent = 50f
 
-    private var smoothing = 0.5f
 
     private var outlineStrength = 0.5f
 
@@ -267,7 +266,23 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
     /** Re-arms the backdrop scene after NetEase rebinds the mini player. */
 
+    private val glass = io.github.offlineglass.hook.glasmio.GlasmioPlayer { canvas ->
+        val source = scene
+        val target = blurTarget
+        val input = source?.let { renderNodeField?.get(it) as? RenderNode }
+        if (source != null && target != null && input?.hasDisplayList() == true) {
+            canvas.drawColor(neteaseSceneBaseColor(source, fillColor))
+            source.getLocationInWindow(sourceLocation)
+            target.getLocationInWindow(targetLocation)
+            canvas.translate((sourceLocation[0] - targetLocation[0]).toFloat(),
+                (sourceLocation[1] - targetLocation[1]).toFloat())
+            canvas.drawRenderNode(input)
+        }
+    }
+    fun releaseGlass() = glass.release()
+
     fun prepareScene(
+        dark: Boolean,
 
         scene: View?,
 
@@ -293,6 +308,7 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         this.blurTarget = target
         val opticalConfig = io.github.offlineglass.hook.HookConfigReader.read(target.context, target.context.packageName)
+        glass.update(target, scene, opticalConfig, dark)
         postureEnabled = opticalConfig.postureEffectsEnabled
         liquidViscosity = opticalConfig.liquidViscosity
         refractionScale = opticalConfig.refractionScale
@@ -505,7 +521,6 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         radiusPercent: Float,
 
-        smoothing: Float,
 
         outlineStrength: Float,
 
@@ -515,7 +530,6 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
             abs(this.radiusPercent - radiusPercent) < 0.001f &&
 
-            abs(this.smoothing - smoothing) < 0.001f &&
 
             abs(this.outlineStrength - outlineStrength) < 0.001f
 
@@ -527,7 +541,6 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         this.radiusPercent = radiusPercent
 
-        this.smoothing = smoothing
 
         this.outlineStrength = outlineStrength
 
@@ -541,6 +554,7 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         if (bounds.isEmpty) return
 
+        if (glass.paint(canvas)) return
         diagDraws++
 
         val diagStart = System.nanoTime()
@@ -565,7 +579,7 @@ internal class NeteaseMiniPlayerGlassDrawable(
 
         val radius = min(rect.width(), rect.height()) * radiusPercent / 100f - inset
 
-        path.setBottomBarSquircle(rect, radius.coerceAtLeast(0f), smoothing)
+        path.setGlasmioContour(rect, radius.coerceAtLeast(0f))
 
 
 

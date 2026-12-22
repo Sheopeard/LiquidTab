@@ -2,7 +2,6 @@ package io.github.offlineglass.hook.adapters.xhs
 
 import android.app.Activity
 import android.content.Context
-import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.util.Log
@@ -28,13 +27,13 @@ internal object XhsNoteTop {
         Thread(task, "LiquidTab-XhsNoteTop").apply { isDaemon = true }
     }
 
-    fun start(activity: Activity) = sessions.getOrPut(activity) { Session(activity) }.start()
+    fun start(activity: Activity, scene: XhsNoteScene) = sessions.getOrPut(activity) { Session(activity, scene) }.start()
     fun pause(activity: Activity) { sessions[activity]?.pause() }
     fun dispose(activity: Activity) { sessions.remove(activity)?.dispose() }
 
-    private class Session(activity: Activity) {
+    private class Session(activity: Activity, private val scene: XhsNoteScene) {
         private val root = activity.window.decorView as ViewGroup
-        private var config: GlassConfig? = null
+        private var config: GlassConfig? = HookConfigReader.cachedSnapshot(activity.packageName)?.takeIf { it.glassmioEnabled }
         private var skin: Skin? = null
         private var observer: ViewTreeObserver? = null
         private var layoutChanged = true
@@ -43,7 +42,16 @@ internal object XhsNoteTop {
         private var searchAt = -350L
         private var missingLogged = false
         private val onLayout = ViewTreeObserver.OnGlobalLayoutListener { layoutChanged = true }
-        private val onDraw = ViewTreeObserver.OnPreDrawListener { update(); true }
+        private var firstLayout = true
+        private val onDraw = ViewTreeObserver.OnPreDrawListener {
+            update()
+            if (firstLayout && skin != null && config?.glassmioEnabled == true) {
+                firstLayout = false
+                layoutChanged = true
+                root.postInvalidateOnAnimation()
+                false
+            } else true
+        }
         private val retry = Runnable { root.invalidate() }
 
         fun start() {
@@ -78,7 +86,7 @@ internal object XhsNoteTop {
             val now = SystemClock.uptimeMillis()
             if (now - configAt >= 1000L) refreshConfig()
             val currentConfig = config ?: return
-            if (!currentConfig.enabled || !currentConfig.xhsTopBar) {
+            if (!currentConfig.enabled) {
                 skin?.restore()
                 skin = null
                 layoutChanged = true
@@ -92,7 +100,10 @@ internal object XhsNoteTop {
             }
             current?.suspendActions()
             if (!layoutChanged) return
-            val delay = 350L - (now - searchAt)
+            // A layout with newly inflated controls supersedes the earlier miss.
+            // find() already has a depth and node budget. No timer on first bind.
+            val delay = if (current == null && currentConfig.glassmioEnabled)
+                0L else 350L - (now - searchAt)
             if (delay > 0L) {
                 root.removeCallbacks(retry)
                 root.postDelayed(retry, delay)
@@ -108,7 +119,7 @@ internal object XhsNoteTop {
             }
             missingLogged = false
             current?.restore()
-            skin = Skin(binding).also { it.update(currentConfig, true) }
+            skin = Skin(binding, scene).also { it.update(currentConfig, true) }
             Log.i("LiquidTabXhsNoteTop", "note title attached to native feed and actions")
         }
 
@@ -160,9 +171,9 @@ internal object XhsNoteTop {
         override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
     }
 
-    private class Skin(val binding: XhsNoteTopBinding) {
+    private class Skin(val binding: XhsNoteTopBinding, scene: XhsNoteScene) {
         private val context = binding.title.context
-        private val plates = XhsNoteTopPlates(binding)
+        private val plates = XhsNoteTopPlates(binding, scene)
         private val hits = Layer(context)
         private var followControls = emptyList<XhsNoteTopBinding.Follow>()
         private var follow: XhsNoteTopBinding.Follow? = null
@@ -178,7 +189,7 @@ internal object XhsNoteTop {
         private val backgrounds = LinkedHashMap<View, Drawable?>()
         private val foregrounds = LinkedHashMap<View, Drawable?>()
         private val positions = LinkedHashMap<View, Pair<Float, Float>>()
-        private val nameClip = binding.nameGroup.clipBounds
+        private val author = XhsNoteAuthorLayout(binding.nameGroup, binding.name)
         private val avatarScaleX = binding.avatarFrame.scaleX
         private val avatarScaleY = binding.avatarFrame.scaleY
         private val avatarPivot = binding.avatarFrame.takeIf { it.isPivotSet }?.let { it.pivotX to it.pivotY }
@@ -231,6 +242,7 @@ internal object XhsNoteTop {
             reserveTop()
             plates.update(config)
             if (layoutChanged || visibilityChanged || followChanged) layout()
+            plates.syncButtons()
         }
 
         fun pause() {
@@ -285,19 +297,15 @@ internal object XhsNoteTop {
             val followView = follow?.control?.takeIf { it.isShown && it.width > 0 }
             val followWidth = followView?.width?.coerceAtLeast(dp(56)) ?: 0
             val followStart = shareStart - gap - followWidth
-            val authorStart = side + height + gap
+            val authorStart = side + height
             val authorEnd = if (followView == null) shareStart - gap else followStart - gap
             if (authorEnd - authorStart < height) return
             restoreArtwork()
             val avatarCenter = authorStart + height / 2f
             val avatarScale = 0.88f
             val avatarRadius = binding.avatarDiameter() * avatarScaleX * avatarScale / 2f
-            val name = binding.name
-            val textLayout = name.layout?.takeIf { it.lineCount > 0 }
-            val textLeft = textLayout?.getLineLeft(0) ?: 0f
-            val textWidth = textLayout?.getLineWidth(0) ?: name.width.toFloat()
             val nameStart = avatarCenter + avatarRadius + dp(3)
-            val authorRight = (nameStart + textWidth + dp(10)).roundToInt()
+            val authorRight = author.place(nameStart, authorEnd, centerY, height, dp(3), dp(10))
                 .coerceIn(authorStart + height, authorEnd)
 
             place(0, side, y, height, height)
@@ -314,17 +322,6 @@ internal object XhsNoteTop {
             frame.scaleX = avatarScaleX * avatarScale
             frame.scaleY = avatarScaleY * avatarScale
             move(frame, avatarCenter - leftInRow(frame) - frame.pivotX, centerY - topInRow(frame) - frame.pivotY)
-            val nameLeft = leftInRow(name) + name.compoundPaddingLeft + textLeft - name.scrollX
-            val lineCenter = name.baseline.takeIf { it >= 0 }?.let { baseline ->
-                baseline + (name.paint.ascent() + name.paint.descent()) / 2f
-            } ?: (name.height / 2f)
-            val nameCenter = topInRow(name) + lineCenter - name.scrollY
-            val nameShift = nameStart - nameLeft
-            move(binding.nameGroup, nameShift, centerY - nameCenter)
-            val clipWidth = (authorRight - dp(8) - leftInRow(binding.nameGroup) - nameShift)
-                .roundToInt().coerceAtLeast(0)
-            val clip = Rect(0, 0, clipWidth, binding.nameGroup.height)
-            if (binding.nameGroup.clipBounds != clip) binding.nameGroup.clipBounds = clip
             followView?.let { center(it, followStart + followWidth / 2f, centerY) }
             describe(0, binding.back.contentDescription ?: "返回")
             describe(1, binding.name.text)
@@ -431,7 +428,7 @@ internal object XhsNoteTop {
             binding.container.removeView(plates)
             binding.container.clipChildren = clipChildren
             binding.title.isClickable = titleClickable
-            binding.nameGroup.clipBounds = nameClip
+            author.restore()
             binding.avatarFrame.apply {
                 scaleX = avatarScaleX
                 scaleY = avatarScaleY

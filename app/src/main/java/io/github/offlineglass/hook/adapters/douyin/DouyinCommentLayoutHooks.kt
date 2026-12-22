@@ -2,6 +2,7 @@ package io.github.offlineglass.hook.adapters.douyin
 
 import android.app.Activity
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.view.View
@@ -14,16 +15,17 @@ import android.widget.LinearLayout
 import io.github.offlineglass.hook.compat.XC_MethodHook
 import io.github.offlineglass.hook.compat.XposedBridge
 import java.lang.reflect.Modifier
-import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
 /** Native compound comment layout; no resource IDs or numeric version bindings. */
 internal object DouyinCommentLayoutHooks {
     private const val WIDGETS = "com.ss.android.ugc.aweme.comment.widget."
     private var installed = false
-    private val sheets = WeakHashMap<View, WeakReference<ViewGroup>>()
+    private val sheets = WeakHashMap<View, WeakHashMap<ViewGroup, Unit>>()
+    private val visibleBounds = Rect()
     private val homeRoots = WeakHashMap<View, Boolean>()
-    private val observedSheets = WeakHashMap<ViewGroup, Boolean>()
+    private val observers = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>()
+    private val attachWatched = WeakHashMap<ViewGroup, Unit>()
     private val layoutGenerations = WeakHashMap<ViewGroup, Int>()
     fun layoutGeneration(sheet: ViewGroup): Int = layoutGenerations[sheet] ?: 0
 
@@ -33,57 +35,75 @@ internal object DouyinCommentLayoutHooks {
 
     private fun registerSheet(sheet: ViewGroup) {
         val root = sheet.rootView
-        if (sheets[root]?.get() !== sheet) sheets[root] = WeakReference(sheet)
-        if (observedSheets.put(sheet, true) == true) return
-        val observer = sheet.viewTreeObserver
-        var previousFit: Boolean? = null
-        val listener = ViewTreeObserver.OnPreDrawListener {
-            if (homeRoots[root] == true &&
-                HookConfigReader.startupSnapshot(sheet.context.packageName)?.enabled == true) {
-                DouyinDetailCommentGlass.activity(sheet.context)?.let { activity ->
-                    val visible = visibleSheet(root)
-                    val config = HookConfigReader.read(sheet.context, sheet.context.packageName)
-                    DouyinHomeCommentGlass.update(activity, root, visible, config)
-                    if (config.enabled) {
-                        val fit = requiresNativeNavigationFit(root)
-                        if (previousFit != fit) GlassInstaller.setNavigationBarImmersion(activity, !fit)
-                        updateNavigationAppearance(activity, root)
-                        previousFit = fit
-                    }
-                }
-            }
-            true
-        }
-        observer.addOnPreDrawListener(listener)
+        val candidates = sheets.getOrPut(root) { WeakHashMap() }
+        if (candidates.put(sheet, Unit) != null) return
         sheet.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) = Unit
             override fun onViewDetachedFromWindow(view: View) {
-                if (observer.isAlive) observer.removeOnPreDrawListener(listener)
                 sheet.removeOnAttachStateChangeListener(this)
-                observedSheets.remove(sheet)
-                if (sheets[root]?.get() === sheet) sheets.remove(root)
+                candidates.remove(sheet)
+                if (candidates.isNotEmpty()) return
+                sheets.remove(root)
+                val listener = observers.remove(root) ?: return
+                val tree = root.viewTreeObserver
+                if (tree.isAlive) tree.removeOnPreDrawListener(listener)
             }
         })
+        // Preloaded sheets share a single traversal and a single inset owner.
+        if (root in observers) return
+        var previousFit: Boolean? = null
+        val weakRoot = java.lang.ref.WeakReference(root)
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val windowRoot = weakRoot.get() ?: return@OnPreDrawListener true
+            val visible = visibleSheet(windowRoot)
+            if (visible == null && previousFit == null) return@OnPreDrawListener true
+            val context = visible?.context ?: windowRoot.context
+            val activity = DouyinDetailCommentGlass.activity(context) ?: return@OnPreDrawListener true
+            if (homeRoots[windowRoot] != true && activity.javaClass.name !in targetSpec.activityHints)
+                return@OnPreDrawListener true
+            val config = HookConfigReader.read(context, context.packageName)
+            DouyinHomeCommentGlass.update(activity, windowRoot, visible, config)
+            if (config.enabled) {
+                val fit = visible != null && !DouyinHomeCommentGlass.edgeToEdge(windowRoot, visible)
+                if (previousFit != fit) GlassInstaller.setNavigationBarImmersion(activity, !fit)
+                updateNavigationAppearance(activity, windowRoot, visible)
+                previousFit = if (visible != null) fit else null
+            } else previousFit = null
+            true
+        }
+        observers[root] = listener
+        root.viewTreeObserver.addOnPreDrawListener(listener)
     }
 
-    fun visibleSheet(root: View): ViewGroup? = sheets[root]?.get()?.takeIf {
-        it.isAttachedToWindow && it.isShown && it.alpha > 0f && it.height > 0 && it.rootView === root
+    fun visibleSheet(root: View): ViewGroup? {
+        var match: ViewGroup? = null
+        for (sheet in sheets[root]?.keys ?: return null) {
+            if (!sheet.isAttachedToWindow || !sheet.isShown || sheet.alpha <= .01f ||
+                sheet.rootView !== root || !sheet.getGlobalVisibleRect(visibleBounds) ||
+                visibleBounds.width() < root.width / 2
+            ) continue
+            // The native pager can leave a prepared sheet attached beside the
+            // foreground sheet. Never bind a second visible composer by chance.
+            if (match != null) return null
+            match = sheet
+        }
+        return match
     }
 
     fun requiresNativeNavigationFit(root: View): Boolean =
-        visibleSheet(root) != null && !DouyinHomeCommentGlass.edgeToEdge(root)
+        visibleSheet(root)?.let { !DouyinHomeCommentGlass.edgeToEdge(root, it) } == true
 
     private data class NavigationAppearance(val color: Int, val darkIcons: Boolean)
     private data class NavigationOwnership(val original: NavigationAppearance, val applied: NavigationAppearance)
     private val navigationAppearance = WeakHashMap<Activity, NavigationOwnership>()
 
-    fun updateNavigationAppearance(activity: Activity, root: View) {
+    fun updateNavigationAppearance(activity: Activity, root: View, sheet: ViewGroup? = visibleSheet(root)) {
+        if (sheet == null && activity !in navigationAppearance) return
         val window = activity.window
         val controller = window.insetsController ?: return
         val light = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         val current = NavigationAppearance(window.navigationBarColor, controller.systemBarsAppearance and light != 0)
         val owned = navigationAppearance[activity]
-        val sheet = visibleSheet(root)
         val color = sheet?.let(::panelColor)
         if (color == null) {
             if (owned != null) {
@@ -97,7 +117,7 @@ internal object DouyinCommentLayoutHooks {
         }
 
         val desired = NavigationAppearance(
-            if (DouyinHomeCommentGlass.edgeToEdge(root)) Color.TRANSPARENT else color,
+            if (sheet != null && DouyinHomeCommentGlass.edgeToEdge(root, sheet)) Color.TRANSPARENT else color,
             Color.luminance(color) > 0.179f,
         )
         if (current == desired) return
@@ -136,6 +156,16 @@ internal object DouyinCommentLayoutHooks {
         runCatching {
             val rootType = Class.forName(WIDGETS + "CommentNestedLayout", false, loader)
             require(ViewGroup::class.java.isAssignableFrom(rootType))
+            XposedBridge.hookAllConstructors(rootType, object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val sheet = p.thisObject as? ViewGroup ?: return
+                    if (attachWatched.put(sheet, Unit) != null) return
+                    sheet.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(view: View) = registerSheet(sheet)
+                        override fun onViewDetachedFromWindow(view: View) = Unit
+                    })
+                }
+            })
             val signature = arrayOf(Boolean::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!,
                 Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
             var type: Class<*>? = rootType

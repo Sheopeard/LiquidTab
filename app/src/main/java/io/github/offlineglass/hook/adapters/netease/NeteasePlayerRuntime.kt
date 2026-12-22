@@ -11,6 +11,7 @@ import android.widget.*
 import androidx.core.graphics.drawable.toBitmap
 import io.github.offlineglass.hook.compat.*
 import io.github.offlineglass.hook.*
+import io.github.offlineglass.hook.adapters.setGlasmioContour
 import io.github.offlineglass.hook.GlassHostLayout.Companion.ROUNDED_RECT_REFRACTION_SHADER
 import io.github.offlineglass.hook.GlassHostLayout.Companion.BLOOM_STROKE_DUAL_SHADER
 import io.github.offlineglass.hook.GlassHostLayout.Companion.PANEL_SHADOW_BLUR_DP
@@ -280,14 +281,29 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
         // The glass drawable owns only the background; restore the actual
         // album, title and buttons (and their containers) before drawing it.
         if (target.alpha == 0f) target.alpha = 1f
-        if (maintenanceDue || neteaseRuntime.visibleChildrenTarget !== target) {
+        if (maintenanceDue || neteaseRuntime.visibleChildrenTarget !== target ||
+            neteaseRuntime.discLayout?.attached == false) {
             neteaseRuntime.visiblePlayerChildren.clear()
             neteaseRuntime.visibleChildrenTarget = target
-            for (name in NETEASE_MINI_PLAYER_CHILD_IDS.values) {
+            var album: View? = null
+            var disc: View? = null
+            var area: View? = null
+            for ((key, name) in NETEASE_MINI_PLAYER_CHILD_IDS) {
                 val id = resources.getIdentifier(name, "id", NETEASE_PACKAGE)
-                if (id != 0) target.findViewById<View>(id)?.let(neteaseRuntime.visiblePlayerChildren::add)
+                if (id == 0) continue
+                val child = target.findViewById<View>(id) ?: continue
+                neteaseRuntime.visiblePlayerChildren.add(child)
+                when (key) {
+                    "album" -> album = child
+                    "disc" -> disc = child
+                    "diskArea" -> area = child
+                }
             }
+            neteaseRuntime.discLayout = NeteaseDiscLayout.bind(
+                neteaseRuntime.discLayout, target, area, album, disc,
+            )
         }
+        neteaseRuntime.discLayout?.align()
         for (child in neteaseRuntime.visiblePlayerChildren) {
             var content: View? = child.takeIf { it.isAttachedToWindow }
             while (content != null && content !== target) {
@@ -333,7 +349,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
 
 
-        // Native ci0.f rewrites the themed root background on rebinding.
+        // The native theme binding rewrites the root background on rebinding.
 
         // Guard owned backgrounds at the setter, not one frame afterwards.
 
@@ -421,6 +437,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             neteaseRuntime.miniPlayerBlurTarget?.let(::disableOpticalSurfaceNativeBlur)
 
+            neteaseRuntime.miniPlayerGlassDrawable?.releaseGlass()
             val drawable = NeteaseMiniPlayerGlassDrawable(
 
                 ROUNDED_RECT_REFRACTION_SHADER,
@@ -443,7 +460,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
                 },
 
-                smoothing = { config.cornerSmoothing },
+                glasmio = true,
 
             )
 
@@ -517,6 +534,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
         neteaseRuntime.playerSceneProbeTarget = target
         neteaseRuntime.miniPlayerScene = playerPager
         neteaseRuntime.miniPlayerGlassDrawable?.prepareScene(
+            dark = dark,
             scene = playerPager.takeUnless { config.solidBarEnabled },
             target = target,
             blurRadius = if (config.solidBarEnabled) 0f else config.blurRadius * density,
@@ -544,7 +562,6 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             radiusPercent = config.cornerRadiusPercent,
 
-            smoothing = config.cornerSmoothing,
 
             outlineStrength = if (dark) {
 
@@ -559,7 +576,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
         )
 
         if (needChrome) {
-            val outlineSignature = "${target.width}:${target.height}:${config.cornerRadiusPercent}:${config.cornerSmoothing}"
+            val outlineSignature = "${target.width}:${target.height}:${config.cornerRadiusPercent}"
             if (neteaseRuntime.playerOutlineSignature != outlineSignature ||
                 neteaseRuntime.contentExtractTarget !== target) {
                 neteaseRuntime.playerOutlineSignature = outlineSignature
@@ -567,13 +584,9 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
             }
         }
 
-        // The baseline capsule was 1084px wide on a 1220px screen: 68px on
-        // both sides. Only set the host width when the native parent can hold
-        // that width plus its side margins; narrower sub-page wrappers keep
-        // their own layout to avoid squeezing the title and controls.
+        // Use the same settled, margin-adjusted width even on player-only pages.
         val playerParent = target.parent as? ViewGroup
-        if (neteaseRuntime.hasNavigationBar && playerParent != null &&
-            playerParent.width - width >= 32f * density &&
+        if (playerParent != null && playerParent.width >= width &&
             target.layoutParams.width != width) {
             val hostWidth = width
             target.layoutParams = target.layoutParams.apply { this.width = hostWidth }
@@ -593,7 +606,7 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
         // animated window coordinates would move the otherwise independent player.
 
-        if (neteaseRuntime.hasNavigationBar && !barVisibilityAnimating && barVisibilityTarget) {
+        if (!barVisibilityAnimating && (barVisibilityTarget || !neteaseRuntime.hasNavigationBar)) {
 
             val horizontalCorrection = hostLocation[0].toFloat() - playerLocation[0]
 
@@ -603,6 +616,9 @@ internal fun GlassHostLayout.adjustNeteaseMiniPlayer() {
 
             }
 
+        }
+
+        if (neteaseRuntime.hasNavigationBar && !barVisibilityAnimating && barVisibilityTarget) {
             val desiredBottom = hostLocation[1].toFloat() - NETEASE_MINI_PLAYER_GAP_DP * density
 
             val currentBottom = playerLocation[1].toFloat() + target.height
@@ -1581,7 +1597,7 @@ internal fun GlassHostLayout.updateNeteaseClipPaths() {
 
             "${player?.left}/${player?.top}/${player?.right}/${player?.bottom}/" +
 
-            "${config.cornerRadiusPercent}/${config.cornerSmoothing}"
+            "${config.cornerRadiusPercent}"
 
         if (geometrySignature == neteaseRuntime.clipGeometrySignature) return
 
@@ -1595,13 +1611,12 @@ internal fun GlassHostLayout.updateNeteaseClipPaths() {
 
             val pillPath = Path()
 
-            pillPath.setBottomBarSquircle(
+            pillPath.setGlasmioContour(
 
                 neteaseRuntime.bottomBarRect,
 
                 min(width.toFloat(), navHeight) * (config.cornerRadiusPercent / 100f),
 
-                config.cornerSmoothing,
 
             )
 
@@ -1637,7 +1652,7 @@ internal fun GlassHostLayout.updateNeteaseClipPaths() {
 
             val playerPath = Path()
 
-            playerPath.setBottomBarSquircle(bar, playerRadius, config.cornerSmoothing)
+            playerPath.setGlasmioContour(bar, playerRadius)
 
             clipPath.op(playerPath, Path.Op.UNION)
 
@@ -1675,13 +1690,12 @@ internal fun GlassHostLayout.drawNeteaseMiniPlayerGlass(canvas: Canvas) {
 
         // -- Glass background of the player capsule --------------------------
 
-        neteaseRuntime.playerPath.setBottomBarSquircle(
+        neteaseRuntime.playerPath.setGlasmioContour(
 
             bar,
 
             min(bar.width(), bar.height()) * (config.cornerRadiusPercent / 100f),
 
-            config.cornerSmoothing,
 
         )
 
@@ -2067,7 +2081,7 @@ internal fun GlassHostLayout.drawNeteasePlayerAmbientShadow(canvas: Canvas, dark
 
         val radius = min(bar.width(), bar.height()) * (config.cornerRadiusPercent / 100f)
 
-        playerPath.setBottomBarSquircle(bar, radius, config.cornerSmoothing)
+        playerPath.setGlasmioContour(bar, radius)
 
         panelShadowPaint.color = Color.TRANSPARENT
 

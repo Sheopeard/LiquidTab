@@ -146,7 +146,7 @@ internal object CainiaoArtworkCapture {
             drawLeaf(canvas, icon, center, top, iconScale)
             if (label != null && label.width > 0 && label.height > 0 && label.text.isNotEmpty()) {
                 drawLabel(canvas, label, center, top + iconHeight + gap, iconScale,
-                    if (managerEnglishLabels) NavigationLabelLocalization.toEnglish("cainiao", label.text.toString())
+                    if (managerEnglishLabels) NavigationLabelLocalization.localize("cainiao", label.text.toString())
                     else label.text.toString())
             }
             // Badge size and colour stay native; anchor follows the enlarged icon's top/right.

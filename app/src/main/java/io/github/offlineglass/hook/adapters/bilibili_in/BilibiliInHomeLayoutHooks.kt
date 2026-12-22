@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.bilibili_in
 
+import io.github.offlineglass.hook.glasmio.TopGradientView
 import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
@@ -140,7 +141,7 @@ internal object BilibiliInHomeLayoutHooks {
         }
         private val overlay = Overlay(activity).apply { clipChildren = false; clipToPadding = false }
         private val topGradient = HomeEdgeColorGradient(top = true)
-        private val top = View(activity).apply {
+        private val top = TopGradientView(activity).apply {
             background = topGradient
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -227,7 +228,7 @@ internal object BilibiliInHomeLayoutHooks {
         private fun update() {
             val now = SystemClock.uptimeMillis()
             if (now - lastConfig >= 500L) { config = HookConfigReader.read(activity, activity.packageName); lastConfig = now }
-            val enabled = config.enabled && config.bilibiliTopBar
+            val enabled = config.enabled
             (page.parent as? View)?.let { frame ->
                 if (frameConfigured !== frame || frameEnabled != enabled || now-frameConfiguredAt >= 1000L) {
                     frameConfigured?.takeIf { it !== frame }?.let { BilibiliInFrameInsets.release(it) }
@@ -300,7 +301,10 @@ internal object BilibiliInHomeLayoutHooks {
             if (bottomHost?.isAttachedToWindow != true) bottomHost = (0 until content.childCount)
                 .map { content.getChildAt(it) }.filterIsInstance<GlassHostLayout>().firstOrNull()
             val bar = bottomHost?.takeIf { it.width > 0 && it.height > 0 }
-            val searchWidth = glassHostWidthPx(content, 5, config, d).coerceAtMost(content.width)
+            val searchBaseline = glassHostWidthPx(content, 5, config, d).coerceAtMost(content.width)
+            val searchWidth = io.github.offlineglass.hook.fullBottomBarAdjustedWidthPx(
+                searchBaseline, content.width, d, config.fullBarSideMarginPercent,
+            )
             val searchLeft = (content.width - searchWidth) / 2
             val barTop: Int
             val barLeft: Int
@@ -325,8 +329,13 @@ internal object BilibiliInHomeLayoutHooks {
             val avatarLeft = (channelLeft - gap - circle).coerceAtLeast(0)
             val dark = dark()
             topGradient.setDark(dark)
+            top.updateBlur(config.topGradientBlurEnabled, page)
+            bottom.visibility = if (config.bottomGradientBlurEnabled) View.INVISIBLE else View.VISIBLE
             fade.setDark(dark)
-            place(top, 0, 0, content.width, y + h + (BILIBILI_HOME_TOP_FADE_DP * d).roundToInt())
+            val veilHeight = if (config.topGradientBlurEnabled)
+                io.github.offlineglass.hook.glasmio.statusStripHeight(content, origin[1])
+            else y + h + (BILIBILI_HOME_TOP_FADE_DP * d).roundToInt()
+            place(top, 0, 0, content.width, veilHeight)
             place(panels[0], avatarLeft, y+(h-circle)/2, circle, circle)
             place(panels[1], channelLeft, y, tabWidth, h)
             val searchTop = if (config.bilibiliInDetachedSearch) barTop else barTop-gap-h
@@ -335,8 +344,10 @@ internal object BilibiliInHomeLayoutHooks {
             val dockAction = (-1).takeIf { config.feedScrollCollapse && !config.bilibiliInDetachedSearch }
             place(panels[2], searchLeft, searchTop, searchWidth, searchDock.hostHeight(bar, dockAction, h))
             searchDock.update(panels[2], bar, dockAction, barLeft, barTop, searchLeft, searchTop, searchWidth, h, gap)
-            val fadeTop = (searchTop-h/2-gap).coerceAtLeast(0)
-            place(bottom, 0, fadeTop, content.width, content.height-fadeTop)
+            if (!config.bottomGradientBlurEnabled) {
+                val fadeTop = (searchTop-h/2-gap).coerceAtLeast(0)
+                place(bottom, 0, fadeTop, content.width, content.height-fadeTop)
+            }
             halo.bind(panels, config.cornerSmoothing, dark, config.liquidGlassEnabled, searchDock.width, searchDock.height)
             val topBarBottom = origin[1] + y + h
             val feedTop = topBarBottom + (BILIBILI_HOME_TOP_CLEARANCE_DP * d).roundToInt()
@@ -552,7 +563,7 @@ internal object BilibiliInHomeLayoutHooks {
             if (content.viewTreeObserver.isAlive) content.viewTreeObserver.removeOnPreDrawListener(this)
             restoreGeometry()
             // Destruction releases ownership; while enabled a replacement must not flash native chrome.
-            if (!config.enabled || !config.bilibiliTopBar) restoreChrome() else nativeAlpha.keys.forEach { blockedChrome.remove(it) }
+            if (!config.enabled) restoreChrome() else nativeAlpha.keys.forEach { blockedChrome.remove(it) }
             nativeAlpha.clear(); panels.forEach { it.animate().cancel() }
             (page.parent as? View)?.let { BilibiliInFrameInsets.release(it) }
             (overlay.parent as? ViewGroup)?.removeView(overlay)

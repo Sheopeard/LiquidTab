@@ -31,7 +31,7 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
     private val artistClass = destinationClass("artist_fragment")
     private val albumClasses = setOfNotNull(destinationClass("action_album_compose"), destinationClass("action_song_compose"))
     private val playlistClass = destinationClass("action_playlist")
-    private val playlistControls = AppleMusicPlaylistControls(bottom)
+    private val playlistControls = AppleMusicPlaylistControls(bottom) { pageTintFraction }
     private val curatorClass = destinationClass("curator_label_fragment")
     private val pathRoomClass = destinationClass("action_compose_path_room")
     private val destinations = albumClasses + listOfNotNull(artistClass, playlistClass, curatorClass, pathRoomClass)
@@ -57,10 +57,6 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
             Role.FAVORITE to labels("favorite_button", "undo_favorite_button"),
         )
     }
-    private val childId = runCatching {
-        AccessibilityNodeInfo::class.java.getDeclaredMethod("getChildId", Int::class.javaPrimitiveType)
-            .apply { isAccessible = true }
-    }.getOrNull()
     private val albumRoles by lazy {
         roles.filterKeys { it.top } + mapOf(
             Role.SHUFFLE to labels("shuffle", "play_shuffled", "shuffle_all"),
@@ -107,16 +103,12 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
 
     internal enum class Role(val top: Boolean = false, val fixed: Boolean = false) {
         BACK(top = true), SHARE(top = true), MORE(top = true),
-        INFO(fixed = true), PLAY(fixed = true), FAVORITE(fixed = true), CARD, CARD_ACTION,
+        INFO(fixed = true), PLAY(fixed = true), FAVORITE(fixed = true), CARD, CARD_ACTION, SEARCH,
         SHUFFLE(fixed = true), ALBUM_PLAY(fixed = true), ALBUM_LIBRARY(fixed = true);
 
         val albumAction get() = this == SHUFFLE || this == ALBUM_PLAY || this == ALBUM_LIBRARY
     }
 
-    private data class Semantic(
-        val id: Int, val parent: Int, val bounds: Rect, val label: String?,
-        val clickable: Boolean, val longClickable: Boolean,
-    )
     private data class Control(
         val role: Role, val anchor: Any, val modifier: Any, val surface: AppleMusicArtistOptics.Surface,
         val backdrop: AppleMusicArtistCompose.Material?,
@@ -249,7 +241,8 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
             interpolator = android.view.animation.AccelerateDecelerateInterpolator()
             addUpdateListener {
                 tintFraction = it.animatedValue as Float
-                controls.forEach { control -> if (!control.surface.highlightOnly) control.surface.invalidate() }
+                // Glasmio consumes the new fraction in refresh(), once per frame.
+                controls.forEach { control -> if (!control.surface.useGlasmio && !control.surface.highlightOnly) control.surface.invalidate() }
                 topGlass.invalidateTint()
                 bottom.postInvalidateOnAnimation()
             }
@@ -335,7 +328,7 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
         ArtistDiagnostics.attach(compose.context)
         val abi = OverflowDraw.abi(compose)
         val root = abi.root.invoke(compose) ?: return
-        val semantics = if (contentOnly) emptyList() else semantics(compose).orEmpty()
+        val semantics = if (contentOnly) emptyList() else AppleMusicPageNodes.semantics(compose).orEmpty()
         val albumPlayOwners = if (album && semantics.isNotEmpty()) {
             val byId = semantics.associateBy { it.id }
             semantics.asSequence().filter { it.label in albumRoles.getValue(Role.ALBUM_PLAY) }
@@ -387,7 +380,11 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
             }
             if (role.top) {
                 val branch = geometry.platter(node, root) ?: node
-                val exterior = if (standaloneToolbar || playlist) geometry.exteriorLayer(branch) else null
+                val exterior = when {
+                    role == Role.SHARE || role == Role.MORE -> geometry.actionLayer(node, root, bounds, density)
+                    standaloneToolbar || playlist -> geometry.exteriorLayer(branch)
+                    else -> null
+                }
                 topAnchors[role] = AppleMusicArtistTopGlass.Anchor(bounds, geometry.placement(branch), exterior)
             } else {
                 middleAnchors[role] = bounds
@@ -506,8 +503,14 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
                     val sources = if (cachedCard != null) cachedCard.surface.native.sources else {
                         val solid = geometry.solid(node, root, cardBounds, density, Role.CARD)
                         val backdrop = geometry.material(node, root, cardBounds, Role.CARD, density)
-                        val cardSources = backdrop?.sources ?: { middleBackdrops.flatMap { it.sources() }.distinctBy { it.node } }
+                        val cardSources = {
+                            backdrop?.sources?.invoke().orEmpty().ifEmpty {
+                                middleBackdrops.flatMap { it.sources() }.distinctBy { it.node }
+                            }
+                        }
                         solid?.copy(sources = cardSources,
+                            artwork = solid.artwork ?: backdrop?.artwork,
+                            frameClip = solid.frameClip ?: backdrop?.frameClip,
                             covered = (solid.covered + backdrop?.covered.orEmpty() +
                                 listOfNotNull(backdrop?.let { it.haze to it.draw }))
                                 .filter { it.first !== solid.haze }.distinctBy { it.first },
@@ -540,6 +543,9 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
             val reused = controls.singleOrNull { it.role == role && it.modifier === native.haze &&
                 (topAnchors[role]?.exterior == null || it.surface.pressLayer?.layout === topAnchors[role]?.exterior?.layout) &&
                 it.surface.native.placement?.target === native.placement?.target &&
+                it.surface.native.artwork?.layout === native.artwork?.layout &&
+                it.surface.native.artwork?.offsetX == native.artwork?.offsetX &&
+                it.surface.native.artwork?.rect == native.artwork?.rect &&
                 it.surface.native.toolbarItem?.backdrop === native.toolbarItem?.backdrop &&
                 it.surface.native.toolbarItem?.icon === native.toolbarItem?.icon &&
                 it.surface.native.covered.map { pair -> pair.first } == native.covered.map { pair -> pair.first } }
@@ -556,7 +562,7 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
             if (!role.top) ArtistDiagnostics.log("binding $role node=${System.identityHashCode(native.haze)}")
             ArtistDiagnostics.log("bind $role solid=${native.solid} bounds=${native.bounds()} " +
                 "cover=${native.covered.size} highlightOnly=${surface.highlightOnly} frame=${native.frameClip != null} " +
-                "art=${native.artwork != null} artClip=${native.artwork?.clip != null}")
+                "art=${native.artwork != null} artClip=${native.artwork?.clip != null} dx=${native.artwork?.offsetX}")
             if (!AppleMusicArtistOptics.bind(native.haze, surface)) return@mapNotNull null
             Control(role, anchors.getValue(role), native.haze, surface, ownBackdrops[role])
         }.toMutableList()
@@ -596,37 +602,6 @@ internal class AppleMusicArtistGlass(private val bottom: GlassHostLayout) {
         if (issue == previousIssue) return
         previousIssue = issue
         ArtistDiagnostics.log(issue)
-    }
-
-    private fun semantics(compose: View): List<Semantic>? {
-        val provider = compose.accessibilityNodeProvider ?: return null
-        val readChild = childId ?: return null
-        val pending = ArrayDeque<Pair<Int, Int>>()
-        val visited = HashSet<Int>()
-        val result = ArrayList<Semantic>()
-        pending.add(View.NO_ID to View.NO_ID)
-        while (pending.isNotEmpty() && visited.size < 240) {
-            val (id, parent) = pending.removeFirst()
-            if (!visited.add(id)) continue
-            val node = provider.createAccessibilityNodeInfo(id) ?: continue
-            try {
-                val bounds = Rect()
-                node.getBoundsInScreen(bounds)
-                if (node.isVisibleToUser && !bounds.isEmpty) {
-                    result += Semantic(id, parent, bounds, node.contentDescription?.toString()
-                        ?: node.text?.toString(), node.isClickable, node.isLongClickable)
-                }
-                for (i in 0 until minOf(node.childCount, 40)) {
-                    val packed = readChild.invoke(node, i) as Long
-                    val child = (packed ushr 32).toInt()
-                    if (child != Int.MAX_VALUE) pending.add(child to id)
-                }
-            } finally {
-                @Suppress("DEPRECATION")
-                node.recycle()
-            }
-        }
-        return result.takeIf { pending.isEmpty() }
     }
 
     private fun findArtist(content: View): View? {

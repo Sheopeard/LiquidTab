@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "backend": "lsp-in-process",
+  "files": [
+    {
+      "name": "libliquidtab_home_probe_v3.so",
+      "sha256": "565f77f0216a02565ec1f2d10d5e14234446f7da574a2716ca8c919985431ac7"
+    },
+    {
+      "name": "libliquidtab_home_semantic_provider.so",
+      "sha256": "3c630baa0ba57fab37f0e5019f82d44be946f7eaa02c987350b1b2957c5636db"
+    },
+    {
+      "name": "libliquidtab_home_dock_layout_v16.so",
+      "sha256": "90655a0d0a378e12fc1fb5af37309a97241d25881c2fe4b6062fda282258e693"
+    },
+    {
+      "name": "libliquidtab_home_menu_scene_background_v11.so",
+      "sha256": "c99ceea93afcd9905ea8191bf55f8541df89afa886835bb7ed4655a68c0893fd"
+    },
+    {
+      "name": "libliquidtab_home_folder_interactions_v6.so",
+      "sha256": "86aa43571e32fb1127561267c8174df926073ff96fcefd0603f75316165a0133"
+    },
+    {
+      "name": "libliquidtab_home_code_guard_settings_v33.so",
+      "sha256": "9a79ad08d053ae552f28bdb2003eb46ca0925483c1dad018fcf57c97f1236ae2"
+    },
+    {
+      "name": "libliquidtab_home_shell_bootstrap_v3.so",
+      "sha256": "fa306ee219c8bc32d2898bfbb081274103e0f158ae7076389e38ff95145d9b08"
+    },
+    {
+      "name": "libliquidtab_home_material_roles_v59.so",
+      "sha256": "5218f3556a714744226abd3a6bca25efdfd8e7150ab751db05c5b8c12155def1"
+    },
+    {
+      "name": "libliquidtab_home_kyant_v163.so",
+      "sha256": "296b55896d6a3336524f24451a0bfea9b95e0f2d981db997d06b855b32943ed3"
+    },
+    {
+      "name": "libliquidtab_home_runtime.so",
+      "sha256": "f93405c02674535dcbd8cd02d57b7cb22aaf7ddf1ac18f1d98903a3dfe96bee4"
+    }
+  ]
+}

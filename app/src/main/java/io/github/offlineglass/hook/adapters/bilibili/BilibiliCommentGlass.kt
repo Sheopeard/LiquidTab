@@ -32,13 +32,17 @@ import kotlin.math.roundToInt
 
 /** A bridge into the host's Compose ABI; native text, semantics and clicks stay in Compose. */
 internal object BilibiliCommentGlass {
-    private val owners = WeakHashMap<View, Owner>()
+    // A live composition and its overlay keep the owner alive. A strong value
+    // here would retain the decor (and therefore the weak key) after page exit.
+    private val owners = WeakHashMap<View, WeakReference<Owner>>()
+    private fun ownerFor(view: View, api: Bridge): Owner = owners[view]?.get()
+        ?: Owner(view, api).also { owners[view] = WeakReference(it) }
     private val composing = ThreadLocal<Owner?>()
     private var bridge: Bridge? = null
     private var sceneBaseColor = 0xFF17181A.toInt()
 
     fun available(): Boolean = bridge != null
-    fun isRegisteredView(view: View): Boolean = owners.containsKey(view)
+    fun isRegisteredView(view: View): Boolean = owners[view]?.get() != null
 
     fun pageColor(packed: Long) { sceneBaseColor = (packed ushr 32).toInt() or Color.BLACK }
 
@@ -48,69 +52,53 @@ internal object BilibiliCommentGlass {
         return (if (dark) Color.WHITE else Color.BLACK).toLong() shl 32
     }
 
-    fun viewport(view: View, modifier: Any, continueBehindInput: Boolean = true, listKey: Any? = null): Any {
+    fun viewport(view: View, modifier: Any, listKey: Any? = null): Any {
         val api = bridge ?: return modifier
-        val owner = owners.getOrPut(view) { Owner(view, api) }
-        owner.continueBehindInput = continueBehindInput
+        val owner = ownerFor(view, api)
         return owner.decorateScene(modifier, listKey)
     }
 
     fun replyViewport(view: View, modifier: Any, extent: Int,
         wrapHeight: Method, requiredHeight: Method, top: Any, listKey: Any? = null): Any {
         val api = bridge ?: return modifier
-        val owner = owners.getOrPut(view) { Owner(view, api) }
-        owner.continueBehindInput = false
+        val owner = ownerFor(view, api)
         return owner.decorateScene(modifier, listKey)
     }
 
     fun viewportHeight(view: View, container: View): Int {
         val api = bridge ?: return container.height
-        return owners.getOrPut(view) { Owner(view, api) }.viewportHeight(container)
+        return ownerFor(view, api).viewportHeight(container)
     }
 
-    fun begin(args: Array<Any?>) {
-        val api = bridge ?: return
-        runCatching {
-            val view = XposedHelpers.callMethod(args[8], api.consumeName, api.localView) as View
-            val owner = owners.getOrPut(view) { Owner(view, api) }
-            composing.set(owner)
+    fun begin(args: Array<Any?>): Boolean {
+        val api = bridge ?: return false
+        return runCatching {
+            val view = api.view(args[8]) ?: return false
+            if (api.international && (!view.isAttachedToWindow || view.rootView !is ViewGroup)) return false
+            val owner = ownerFor(view, api)
             val density = view.resources.displayMetrics.density
             val side = symmetricGlassSideMarginPx(view, density) / density
             val bottom = glassHostBottomMarginPx(view) / density
-            // Draw outside the padding as well, including the gesture-side gap.
-            val nativeModifier = args[4] ?: api.modifier.getField("Companion").get(null)
-            var continuedScene = owner.decorateInputScene(requireNotNull(nativeModifier))
-            val inMainContainer = generateSequence(view as View?) { it.parent as? View }.any {
-                it.id != View.NO_ID && runCatching { it.resources.getResourceEntryName(it.id) }.getOrNull() == "comment_container"
-            }
-            if (!inMainContainer) {
-                // Replies use a native Column with a weighted list and input sibling.
-                // Reserve zero for the input, but bottom-align its normal unbounded
-                // child above that zero-height slot. The real list now fills beneath
-                // it; no duplicated scene or list measurement feedback is required.
-                val size = api.modifier.classLoader.loadClass("androidx.compose.foundation.layout.SizeKt")
-                val required = size.declaredMethods.single { it.name.startsWith("requiredHeight-") && it.parameterTypes.size == 2 }
-                val wrap = size.declaredMethods.single { it.name == "wrapContentHeight" && it.parameterTypes.size == 3 }
-                val alignment = api.modifier.classLoader.loadClass("androidx.compose.ui.Alignment").getField("Companion").get(null)
-                val bottomAlignment = XposedHelpers.callMethod(alignment, "getBottom")
-                val companion = api.modifier.getField("Companion").get(null)
-                val floating = wrap.invoke(null, required.invoke(null, companion, 0f), bottomAlignment, true)
-                continuedScene = api.modifier.getMethod("then", api.modifier).invoke(floating, continuedScene)
-                owner.continueBehindInput = false
-            }
-            args[4] = api.padding.invoke(null, continuedScene, side, 0f, side, bottom)
-            // Modifier participates in the host's normal change detection.
+            val original = args[4] ?: api.empty()
+            // Keep the native click targets above a zero-height layout slot.
+            // Its sibling list can fill the released space behind both lenses.
+            args[4] = api.pad(api.floatInput(original), side, 0f, side, bottom)
             args[9] = (args[9] as Int) and 24576.inv()
-        }.onFailure { XposedBridge.log("[LiquidTab/BilibiliCommentGlass] composition: $it") }
+            composing.set(owner)
+            true
+        }.onFailure { XposedBridge.log("[LiquidTab/BilibiliCommentGlass] composition: $it") }.getOrDefault(false)
     }
 
     fun end() = composing.remove()
 
-    fun install(loader: ClassLoader, international: Boolean = false) {
+    fun installInternational(loader: ClassLoader, abi: HostAbi) {
+        bridge = Bridge(loader, abi)
+    }
+
+    fun install(loader: ClassLoader) {
         runCatching {
-            val api = Bridge(loader, international)
+            val api = Bridge(loader)
             bridge = api
-            if (international) return
             val binding = BilibiliCommentBinding.current ?: error("Comment call graph unavailable")
             XposedBridge.hookMethod(binding.capsule, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
@@ -118,7 +106,7 @@ internal object BilibiliCommentGlass {
                     if (param.args.size != 3 || (param.args[0] as? Number)?.toFloat() != 16f || param.result == null) return
                     runCatching {
                         // The space belongs to the weighted native box, so hit regions remain separate.
-                        val inset = api.padding.invoke(null, param.result, 0f, 0f, 8f, 0f)
+                        val inset = api.pad(requireNotNull(param.result), 0f, 0f, 8f, 0f)
                         param.result = owner.text.decorate(inset)
                     }.onFailure { XposedBridge.log("[LiquidTab/BilibiliCommentGlass] text: $it") }
                 }
@@ -172,12 +160,10 @@ internal object BilibiliCommentGlass {
             XposedBridge.hookAllMethods(Activity::class.java, "dispatchTouchEvent", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
-                    if (activity.javaClass.name !in setOf("com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity",
-                            "com.bilibili.ship.theseus.playlist.UnitedPlaylistActivity")) return
+                    if (activity.javaClass.name != "com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity" &&
+                        activity.javaClass.name != "com.bilibili.ship.theseus.playlist.UnitedPlaylistActivity") return
                     val event = param.args.firstOrNull() as? MotionEvent ?: return
-                    owners.values.toList().forEach { owner ->
-                        if (owner.view.get()?.rootView === activity.window.decorView) owner.touch(event)
-                    }
+                    touchActivity(activity, event)
                 }
             })
         }.onFailure {
@@ -195,59 +181,161 @@ internal object BilibiliCommentGlass {
 
     internal fun decorateInternational(modifier: Any, circular: Boolean): Any? {
         val owner = composing.get() ?: return null
-        val spaced = if (circular) modifier else owner.api.padding.invoke(null, modifier, 0f, 0f, 8f, 0f)
+        val spaced = if (circular) modifier else owner.api.pad(modifier, 0f, 0f, 8f, 0f)
         return (if (circular) owner.emoji else owner.text).decorate(spaced)
     }
-    internal fun internationalView(composer: Any): View? {
-        val api = bridge ?: return null
-        return XposedHelpers.callMethod(composer, api.consumeName, api.localView) as? View
-    }
     internal fun touchActivity(activity: Activity, event: MotionEvent) {
-        owners.values.toList().forEach { if (it.view.get()?.rootView === activity.window.decorView) it.touch(event) }
-    }
-    private class Bridge(loader: ClassLoader, val international: Boolean) {
-        val consumeName = if (international) "r" else "consume"
-        val contextName = if (international) "c0" else "getDrawContext"
-        val canvasName = if (international) "a" else "getCanvas"
-        val sizeName = if (international) "e" else "getSize-"
-        val drawContentName = if (international) "C1" else "drawContent"
-        val setCanvasName = if (international) "f" else "setCanvas"
-        val modifier = XposedHelpers.findClass(if (international) "androidx.compose.ui.j" else "androidx.compose.ui.Modifier", loader)
-        val function = XposedHelpers.findClass("kotlin.jvm.functions.Function1", loader)
-        val unit = XposedHelpers.findClass(if (international) "Gy1.q" else "kotlin.Unit", loader).getField(if (international) "a" else "INSTANCE").get(null)
-        val localView = if (international) XposedHelpers.findClass("androidx.compose.ui.platform.J", loader).getDeclaredField("f").get(null)
-            else XposedHelpers.findClass("androidx.compose.ui.platform.AndroidCompositionLocals_androidKt", loader).getDeclaredMethod("getLocalView").invoke(null)
-        val padding: Method = XposedHelpers.findClass(if (international) "d0.w0" else "androidx.compose.foundation.layout.PaddingKt", loader)
-            .declaredMethods.single { if (international) it.name == "l" && it.parameterTypes.size == 5 else
-                it.name.startsWith("padding-") && it.parameterTypes.contentEquals(arrayOf(modifier,
-                    Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
-                    Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)) }
-        val draw: Method = XposedHelpers.findClass(if (international) "I0.l" else "androidx.compose.ui.draw.DrawModifierKt", loader)
-            .declaredMethods.single { it.name == (if (international) "c" else "drawWithContent") && it.parameterTypes.size == 2 }
-        val position: Method = XposedHelpers.findClass(if (international) "X0.c0" else "androidx.compose.ui.layout.OnGloballyPositionedModifierKt", loader)
-            .declaredMethods.single { it.name == (if (international) "a" else "onGloballyPositioned") && it.parameterTypes.size == 2 }
-        val canvas: Method = XposedHelpers.findClass(if (international) "L0.z" else "androidx.compose.ui.graphics.AndroidCanvas_androidKt", loader)
-            .declaredMethods.single { it.name == (if (international) "a" else "getNativeCanvas") && it.parameterTypes.size == 1 }
-        private val composeCanvasClass = if (international) XposedHelpers.findClass("L0.y", loader) else null
-        private val composeCanvas: Method? = if (international) null else XposedHelpers.findClass("androidx.compose.ui.graphics.AndroidCanvas_androidKt", loader)
-            .declaredMethods.single { it.name == "Canvas" && it.parameterTypes.contentEquals(arrayOf(Canvas::class.java)) }
-        private val state: Method = XposedHelpers.findClass(if (international) "androidx.compose.runtime.u1" else "androidx.compose.runtime.SnapshotStateKt", loader)
-            .methods.single { if (international) it.name == "h" && it.parameterTypes.size == 1 else it.name == "mutableStateOf\$default" && it.parameterTypes.size == 4 }
-        fun newState(): Any = if (international) state.invoke(null, 0L) else state.invoke(null, 0L, null, 2, null)
-        fun wrapCanvas(canvas: Canvas): Any = if (international) composeCanvasClass!!.getDeclaredConstructor().newInstance().also { composeCanvasClass.getDeclaredField("a").apply { isAccessible = true }.set(it, canvas) }
-            else composeCanvas!!.invoke(null, canvas)
-        fun context(scope: Any): Any = XposedHelpers.callMethod(scope, contextName)
-        fun size(context: Any): Long = context.javaClass.methods.first { (if (international) it.name == sizeName else it.name.startsWith(sizeName)) && it.parameterTypes.isEmpty() }.invoke(context) as Long
-        fun callback(block: (Any) -> Unit): Any = Proxy.newProxyInstance(function.classLoader, arrayOf(function)) { proxy, method, args ->
-            when (method.name) {
-                "invoke" -> { block(args!![0]); unit }
-                "hashCode" -> System.identityHashCode(proxy)
-                "equals" -> proxy === args?.firstOrNull()
-                "toString" -> "BilibiliCommentGlass"
-                else -> null
-            }
+        if (owners.isEmpty()) return
+        val root = activity.window.decorView
+        for (reference in owners.values) {
+            val owner = reference.get() ?: continue
+            if (owner.view.get()?.rootView === root) owner.touch(event)
         }
     }
+    internal interface HostAbi {
+        val modifier: Class<*>
+        val empty: Any
+        fun view(composer: Any?): View?
+        fun pad(base: Any, start: Float, top: Float, end: Float, bottom: Float): Any
+        fun floatInput(base: Any): Any
+        fun decorate(base: Any, draw: (Any) -> Unit, position: (Any) -> Unit): Any
+        fun updateBounds(coordinates: Any, view: View, bounds: RectF)
+        fun newState(): Any
+        fun drawContent(scope: Any)
+        fun context(scope: Any): Any
+        fun size(context: Any): Long
+        fun canvas(context: Any): Any
+        fun setCanvas(context: Any, canvas: Any)
+        fun unwrapCanvas(canvas: Any): Canvas
+        fun wrapCanvas(canvas: Canvas): Any
+    }
+
+    private class Bridge(loader: ClassLoader, private val intl: HostAbi? = null) {
+        val international get() = intl != null
+        val modifier = intl?.modifier ?: loader.loadClass("androidx.compose.ui.Modifier")
+        private val function by lazy { loader.loadClass("kotlin.jvm.functions.Function1") }
+        private val unit by lazy { loader.loadClass("kotlin.Unit").getField("INSTANCE").get(null) }
+        private val localView by lazy {
+            loader.loadClass("androidx.compose.ui.platform.AndroidCompositionLocals_androidKt")
+                .getDeclaredMethod("getLocalView").invoke(null)
+        }
+        private val padding by lazy {
+            loader.loadClass("androidx.compose.foundation.layout.PaddingKt").declaredMethods.single {
+                it.name.startsWith("padding-") && it.parameterTypes.contentEquals(arrayOf(modifier,
+                    Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType, Float::class.javaPrimitiveType))
+            }
+        }
+        private val draw by lazy {
+            loader.loadClass("androidx.compose.ui.draw.DrawModifierKt").getDeclaredMethod("drawWithContent", modifier, function)
+        }
+        private val position by lazy {
+            loader.loadClass("androidx.compose.ui.layout.OnGloballyPositionedModifierKt")
+                .getDeclaredMethod("onGloballyPositioned", modifier, function)
+        }
+        private val canvas by lazy {
+            loader.loadClass("androidx.compose.ui.graphics.AndroidCanvas_androidKt").declaredMethods.single {
+                it.name == "getNativeCanvas" && it.parameterTypes.size == 1
+            }
+        }
+        private val composeCanvas by lazy {
+            loader.loadClass("androidx.compose.ui.graphics.AndroidCanvas_androidKt").getDeclaredMethod("Canvas", Canvas::class.java)
+        }
+        private val state by lazy {
+            loader.loadClass("androidx.compose.runtime.SnapshotStateKt").methods.single {
+                it.name == "mutableStateOf\$default" && it.parameterTypes.size == 4
+            }
+        }
+        private val floatingInputModifier: Any by lazy {
+            val size = loader.loadClass("androidx.compose.foundation.layout.SizeKt")
+            val vertical = loader.loadClass("androidx.compose.ui.Alignment\$Vertical")
+            val required = size.declaredMethods.single {
+                it.name.startsWith("requiredHeight-") && it.returnType == modifier &&
+                    it.parameterTypes.contentEquals(arrayOf(modifier, Float::class.javaPrimitiveType))
+            }
+            val wrap = size.declaredMethods.single {
+                it.name == "wrapContentHeight" && it.returnType == modifier &&
+                    it.parameterTypes.contentEquals(arrayOf(modifier, vertical, Boolean::class.javaPrimitiveType))
+            }
+            val alignment = loader.loadClass("androidx.compose.ui.Alignment").getField("Companion").get(null)
+            val bottom = XposedHelpers.callMethod(alignment, "getBottom")
+            val zeroHeight = required.invoke(null, empty(), 0f)
+            requireNotNull(wrap.invoke(null, zeroHeight, bottom, true))
+        }
+
+        fun empty(): Any = intl?.empty ?: requireNotNull(modifier.getField("Companion").get(null))
+        fun view(composer: Any?): View? = if (intl != null) intl.view(composer)
+            else XposedHelpers.callMethod(composer, "consume", localView) as? View
+        private val thenModifier by lazy { modifier.getMethod("then", modifier) }
+        fun floatInput(native: Any): Any = intl?.floatInput(native)
+            ?: requireNotNull(thenModifier.invoke(floatingInputModifier, native))
+        fun pad(base: Any, start: Float, top: Float, end: Float, bottom: Float): Any = intl?.pad(base, start, top, end, bottom)
+            ?: requireNotNull(padding.invoke(null, base, start, top, end, bottom))
+        fun newState(): Any = intl?.newState() ?: state.invoke(null, 0L, null, 2, null)
+        fun wrapCanvas(canvas: Canvas): Any = intl?.wrapCanvas(canvas) ?: composeCanvas.invoke(null, canvas)
+        fun unwrapCanvas(hostCanvas: Any): Canvas = intl?.unwrapCanvas(hostCanvas) ?: canvas.invoke(null, hostCanvas) as Canvas
+        fun context(scope: Any): Any = intl?.context(scope) ?: XposedHelpers.callMethod(scope, "getDrawContext")
+        fun canvas(context: Any): Any = intl?.canvas(context) ?: XposedHelpers.callMethod(context, "getCanvas")
+        fun setCanvas(context: Any, canvas: Any) {
+            if (intl != null) intl.setCanvas(context, canvas) else XposedHelpers.callMethod(context, "setCanvas", canvas)
+        }
+        fun drawContent(scope: Any) {
+            if (intl != null) intl.drawContent(scope) else XposedHelpers.callMethod(scope, "drawContent")
+        }
+        // Link the packed Compose geometry accessors once per concrete receiver.
+        private var drawSize: Method? = null
+        private var coordinateSize: Method? = null
+        private var toWindow: Method? = null
+        private val origin = IntArray(2)
+        private fun sizeReader(receiver: Any) = receiver.javaClass.methods.single {
+            it.name.startsWith("getSize-") && it.parameterCount == 0 && it.returnType == java.lang.Long.TYPE
+        }
+        fun size(context: Any): Long {
+            if (intl != null) return intl.size(context)
+            val reader = drawSize?.takeIf { it.declaringClass.isInstance(context) }
+                ?: sizeReader(context).also { drawSize = it }
+            return reader.invoke(context) as Long
+        }
+
+        fun updateBounds(coordinates: Any, reference: WeakReference<View>, bounds: RectF) {
+            val view = reference.get() ?: return
+            if (intl != null) return intl.updateBounds(coordinates, view, bounds)
+            val position = toWindow?.takeIf { it.declaringClass.isInstance(coordinates) }
+                ?: coordinates.javaClass.methods.single {
+                    it.name.startsWith("localToWindow-") && it.returnType == java.lang.Long.TYPE &&
+                        it.parameterTypes.contentEquals(arrayOf(java.lang.Long.TYPE))
+                }.also { toWindow = it }
+            val reader = coordinateSize?.takeIf { it.declaringClass.isInstance(coordinates) }
+                ?: sizeReader(coordinates).also { coordinateSize = it }
+            val packed = position.invoke(coordinates, 0L) as Long
+            val size = reader.invoke(coordinates) as Long
+            view.rootView.getLocationOnScreen(origin)
+            val x = Float.fromBits((packed shr 32).toInt()) + origin[0]
+            val y = Float.fromBits(packed.toInt()) + origin[1]
+            bounds.set(x, y, x + (size shr 32).toInt(), y + size.toInt())
+        }
+
+        fun decorate(base: Any?, onDraw: (Any) -> Unit, onPosition: (Any) -> Unit): Any {
+            if (intl != null) return intl.decorate(base ?: empty(), onDraw, onPosition)
+            return requireNotNull(position.invoke(null, draw.invoke(null, base, callback(onDraw)), callback(onPosition)))
+        }
+
+        fun position(base: Any, positionCallback: (Any) -> Unit): Any =
+            requireNotNull(position.invoke(null, base, callback(positionCallback)))
+
+        private val callbacks = WeakHashMap<(Any) -> Unit, WeakReference<Any>>()
+        private fun callback(block: (Any) -> Unit): Any = callbacks[block]?.get() ?:
+            Proxy.newProxyInstance(function.classLoader, arrayOf(function)) { proxy, method, args ->
+                when (method.name) {
+                    "invoke" -> { block(args!![0]); unit }
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "equals" -> proxy === args?.firstOrNull()
+                    "toString" -> "BilibiliCommentGlass"
+                    else -> null
+                }
+            }.also { callbacks[block] = WeakReference(it) }
+    }
+
 
     private class Owner(view: View, val api: Bridge) {
         val view = WeakReference(view)
@@ -261,7 +349,7 @@ internal object BilibiliCommentGlass {
         }
         private val storyScenes = ArrayList<StoryCommentScene>()
         val sceneBounds = RectF()
-        var continueBehindInput = true
+        private val separateLists = api.international || storyCommentScene
         private val replyNativeHeight = api.newState()
         private var replyOuterTop = Float.NaN
         private val replyOuterBounds = RectF()
@@ -270,8 +358,8 @@ internal object BilibiliCommentGlass {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
                 XposedHelpers.callMethod(replyNativeHeight, "setValue", 0L)
         }
-        private val replyOuterPosition = api.callback { coordinates ->
-            updateBounds(coordinates, this.view, replyOuterBounds, api.international)
+        private val replyOuterPosition: (Any) -> Unit = { coordinates ->
+            api.updateBounds(coordinates, this.view, replyOuterBounds)
             val measured = replyOuterBounds.height().roundToInt()
             val previous = (XposedHelpers.callMethod(replyNativeHeight, "getValue") as Number).toInt()
             if (replyOuterTop.isFinite() && kotlin.math.abs(replyOuterTop - replyOuterBounds.top) > 1f && previous > 0) {
@@ -292,7 +380,7 @@ internal object BilibiliCommentGlass {
             val companion = api.modifier.getField("Companion").get(null)
             // The outer position reports the parent's original constrained size.
             // Only its unbounded child receives nativeHeight + footer extension.
-            var outer = requireNotNull(api.position.invoke(null, companion, replyOuterPosition))
+            var outer = api.position(requireNotNull(companion), replyOuterPosition)
             if (nativeHeight > 0) {
                 outer = requireNotNull(wrapHeight.invoke(null, outer, top, true))
                 val density = view.get()?.resources?.displayMetrics?.density ?: 1f
@@ -339,7 +427,9 @@ internal object BilibiliCommentGlass {
             ambientHost.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
                     if (!view.isAttachedToWindow) {
-                        if (storyCommentScene) {
+                        text.release()
+                        emoji.release()
+                        if (separateLists) {
                             storyScenes.clear()
                             scene.discardDisplayList()
                         }
@@ -356,7 +446,13 @@ internal object BilibiliCommentGlass {
                             ambientVisible = view.isShown
                             ambientLayer.invalidate()
                         }
-                        if (ambientVisible && !api.international) refreshScenePosition()
+                        if (ambientVisible && scene.hasDisplayList()) {
+                            refreshScenePosition()
+                            // Lazy items can move their own layers without re-recording
+                            // the list modifier. Consume that damage before this traversal.
+                            text.prepareFrame(view, scene)
+                            emoji.prepareFrame(view, scene)
+                        }
                     }
                     return true
                 }
@@ -364,102 +460,72 @@ internal object BilibiliCommentGlass {
         }
         fun invalidateAmbient() { ambientLayer.invalidate() }
         private var configTime = 0L
-        private val recordScene = api.callback { scope -> recordScene(scope, scene) }
+        private val recordScene: (Any) -> Unit = { scope -> recordScene(scope, scene) }
 
         private fun recordScene(scope: Any, target: RenderNode) {
             val context = api.context(scope)
-            val original = XposedHelpers.callMethod(context, api.canvasName)
-            val canvas = api.canvas.invoke(null, original) as Canvas
+            val original = api.canvas(context)
+            val canvas = api.unwrapCanvas(original)
             val size = api.size(context)
             val width = Float.fromBits((size shr 32).toInt()).roundToInt()
             val height = Float.fromBits(size.toInt()).roundToInt()
             if (!canvas.isHardwareAccelerated || width <= 0 || height <= 0) {
-                XposedHelpers.callMethod(scope, api.drawContentName)
+                api.drawContent(scope)
             } else {
                 // Record ONLY the list branch once, before its sibling input is drawn.
                 // No window capture, recursive View.draw(), or self-sampling feedback.
                 target.setPosition(0, 0, width, height)
                 val recording = target.beginRecording(width, height)
                 try {
-                    recording.drawColor(sceneBaseColor)
-                    XposedHelpers.callMethod(context, api.setCanvasName, api.wrapCanvas(recording))
-                    XposedHelpers.callMethod(scope, api.drawContentName)
+                    api.setCanvas(context, api.wrapCanvas(recording))
+                    api.drawContent(scope)
                 } finally {
-                    XposedHelpers.callMethod(context, api.setCanvasName, original)
+                    api.setCanvas(context, original)
                     target.endRecording()
                 }
                 canvas.drawRenderNode(target)
-                // The sibling input draw observer must follow the final scroll
-                // recording too, even when its own composition is unchanged.
-                invalidateSceneReaders()
+                publishScene()
             }
         }
         private val sceneRevision = api.newState()
-        private var sceneVersion = 0L
-        private fun invalidateSceneReaders() {
-            XposedHelpers.callMethod(sceneRevision, "setValue", ++sceneVersion)
+        var sceneVersion = 0L
+            private set
+        private var awaitingScene = false
+        private fun publishScene() {
+            val source = view.get() ?: return
+            sceneVersion++
+            text.refresh(source, scene)
+            emoji.refresh(source, scene)
+            // Only a control drawn before the first valid list needs Compose
+            // to replace its placeholder. Scrolling updates retained nodes directly.
+            if (awaitingScene && !sceneBounds.isEmpty) {
+                awaitingScene = false
+                XposedHelpers.callMethod(sceneRevision, "setValue", sceneVersion)
+            }
         }
 
         private var sceneCoordinates: WeakReference<Any>? = null
         private val scenePositionFrame = RectF()
-        private val windowOrigin = IntArray(2)
-        private var localToWindow: Method? = null
 
         private fun refreshScenePosition() {
             val coordinates = sceneCoordinates?.get() ?: return
-            val root = view.get()?.rootView ?: return
             // Compose can move a graphics layer during overscroll without dispatching
             // onGloballyPositioned. Read the actual layer origin on native frames.
-            val method = localToWindow?.takeIf { it.declaringClass.isInstance(coordinates) } ?:
-                coordinates.javaClass.methods.singleOrNull {
-                    it.name.startsWith("localToWindow-") &&
-                        it.parameterTypes.contentEquals(arrayOf(Long::class.javaPrimitiveType))
-                }?.also { localToWindow = it } ?: return
-            val packed = runCatching { method.invoke(coordinates, 0L) as Long }.getOrNull() ?: return
-            root.getLocationOnScreen(windowOrigin)
-            val x = Float.fromBits((packed ushr 32).toInt()) + windowOrigin[0]
-            val y = Float.fromBits(packed.toInt()) + windowOrigin[1]
-            if (!x.isFinite() || !y.isFinite() || sceneBounds.isEmpty) return
-            sceneBounds.offsetTo(x, y)
-            if (scenePositionFrame != sceneBounds) {
-                scenePositionFrame.set(sceneBounds)
-                invalidateSceneReaders()
+            runCatching { api.updateBounds(coordinates, view, scenePositionFrame) }.getOrElse { return }
+            if (scenePositionFrame.left.isFinite() && scenePositionFrame.top.isFinite() &&
+                !scenePositionFrame.isEmpty && scenePositionFrame != sceneBounds) {
+                sceneBounds.set(scenePositionFrame)
+                publishScene()
             }
         }
-        private val inputBounds = RectF()
-        private val inputPosition = api.callback { coordinates -> updateBounds(coordinates, this.view, inputBounds, api.international) }
-        private val continueScene = api.callback { scope ->
-            XposedHelpers.callMethod(sceneRevision, "getValue")
-            val context = api.context(scope)
-            val canvas = api.canvas.invoke(null, XposedHelpers.callMethod(context, api.canvasName)) as Canvas
-            val size = api.size(context)
-            val width = Float.fromBits((size shr 32).toInt())
-            val height = Float.fromBits(size.toInt())
-            if (continueBehindInput && canvas.isHardwareAccelerated && scene.hasDisplayList() && !sceneBounds.isEmpty && !inputBounds.isEmpty) {
-                val saved = canvas.save()
-                canvas.clipRect(0f, 0f, width, height)
-                canvas.translate(sceneBounds.left - inputBounds.left, sceneBounds.top - inputBounds.top)
-                canvas.drawRenderNode(scene)
-                canvas.restoreToCount(saved)
-            }
-            XposedHelpers.callMethod(scope, api.drawContentName)
-        }
-        fun decorateInputScene(modifier: Any): Any = requireNotNull(api.position.invoke(null,
-            api.draw.invoke(null, modifier, continueScene), inputPosition))
-
-        private val scenePosition = api.callback { coordinates ->
-            updateBounds(coordinates, this.view, sceneBounds, api.international)
-            if (!api.international) {
-                sceneCoordinates = WeakReference(coordinates)
-                if (scenePositionFrame != sceneBounds) {
-                    scenePositionFrame.set(sceneBounds)
-                    invalidateSceneReaders()
-                }
-            }
+        private val scenePosition: (Any) -> Unit = { coordinates ->
+            sceneCoordinates = WeakReference(coordinates)
+            if (scene.hasDisplayList()) refreshScenePosition()
+            else api.updateBounds(coordinates, this.view, sceneBounds)
         }
         fun decorateScene(modifier: Any, listKey: Any? = null): Any {
-            if (!storyCommentScene) {
-                return requireNotNull(api.position.invoke(null, api.draw.invoke(null, modifier, recordScene), scenePosition))
+            if (!separateLists) {
+                return api.decorate(modifier, recordScene, scenePosition)
             }
             if (listKey == null) return modifier
             // Primary and replies can occupy the same AndroidComposeView
@@ -468,7 +534,7 @@ internal object BilibiliCommentGlass {
             storyScenes.removeAll { it.key.get() == null }
             val list = storyScenes.firstOrNull { it.key.get() === listKey }
                 ?: StoryCommentScene(listKey).also { storyScenes.add(it) }
-            return requireNotNull(api.position.invoke(null, api.draw.invoke(null, modifier, list.draw), list.position))
+            return api.decorate(modifier, list.draw, list.position)
         }
 
         private inner class StoryCommentScene(listKey: Any) {
@@ -476,26 +542,29 @@ internal object BilibiliCommentGlass {
             private val node = RenderNode("BilibiliStoryCommentList")
             private val bounds = RectF()
             private var coordinates: WeakReference<Any>? = null
-            val position = api.callback {
-                updateBounds(it, view, bounds)
+            val position: (Any) -> Unit = {
+                api.updateBounds(it, view, bounds)
                 coordinates = WeakReference(it)
+                if (scene === node) sceneCoordinates = coordinates
             }
-            val draw = api.callback { scope ->
+            val draw: (Any) -> Unit = { scope ->
+                if (scene !== node) sceneBounds.set(bounds)
                 scene = node
-                sceneBounds.set(bounds)
                 sceneCoordinates = coordinates
                 recordScene(scope, node)
             }
         }
 
         fun capture(): RenderNode? {
-            if (!api.international) XposedHelpers.callMethod(sceneRevision, "getValue")
             val source = view.get() ?: return null
             if (SystemClock.uptimeMillis() - configTime > 1000) {
                 config = HookConfigReader.read(source.context, source.context.packageName)
                 configTime = SystemClock.uptimeMillis()
             }
-            return scene.takeIf { it.hasDisplayList() }
+            if (scene.hasDisplayList() && !sceneBounds.isEmpty) return scene
+            awaitingScene = true
+            XposedHelpers.callMethod(sceneRevision, "getValue")
+            return null
         }
         fun touch(event: MotionEvent) { text.touch(event); emoji.touch(event) }
     }
@@ -508,7 +577,11 @@ internal object BilibiliCommentGlass {
         private val lens = io.github.offlineglass.rendering.PostureGlass.shader(KYANT_LENS_SHADER)
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
-        private val outline = Path()
+        private val exterior = Path()
+        private val transform = Matrix()
+        private val origin = IntArray(2)
+        private val shadowBounds = RectF()
+        private var smoothing = Float.NaN
         private val glassEdge = io.github.offlineglass.rendering.NativeGlassEdge()
         private val shape = RectF()
         private var down = false
@@ -517,27 +590,102 @@ internal object BilibiliCommentGlass {
         private var glowSpread = 0f
         private var touchX = .5f
         private var touchY = .5f
+        private val control = io.github.offlineglass.hook.glasmio.GlasmioControls()
+        private val material = RenderNode("BilibiliCommentOptics").apply { setClipToBounds(false) }
+        private var embedded = false
+        private var legacy = false
+        private var recording = false
+        private var lastInput: RenderNode? = null
+        private var lastX = Float.NaN
+        private var lastY = Float.NaN
         private val drawState = owner.api.newState()
         private var drawVersion = 0L
         private var animator: ValueAnimator? = null
-        private var effectSignature = ""
-        private var ambientSignature = ""
+        private var effectWidth = 0f
+        private var effectHeight = 0f
+        private var effectDensity = 0f
+        private var effectPad = 0
+        private var effectBlur = 0f
+        private var effectLiquid = false
+        private var effectRefraction = 0f
+        private var ambientDensity = Float.NaN
+        private var ambientDark = false
         private var diagnosticWritten = false
-        private val drawCallback = owner.api.callback { scope ->
+        private val drawCallback: (Any) -> Unit = { scope ->
                 runCatching { draw(scope) }.onFailure {
                     if (!diagnosticWritten) {
                         diagnosticWritten = true
                         owner.view.get()?.context?.getExternalFilesDir(null)?.resolve("liquidtab-comment-glass-error.txt")?.writeText(it.stackTraceToString())
                     }
-                    XposedHelpers.callMethod(scope, owner.api.drawContentName)
+                    owner.api.drawContent(scope)
                 }
         }
-        private val positionCallback = owner.api.callback { coordinates ->
-            updateBounds(coordinates, owner.view, bounds, owner.api.international)
+        private val positionCallback: (Any) -> Unit = { coordinates ->
+            val first = bounds.isEmpty
+            owner.api.updateBounds(coordinates, owner.view, bounds)
+            if (first && !bounds.isEmpty && !embedded && !legacy && !owner.config.solidBarEnabled)
+                XposedHelpers.callMethod(drawState, "setValue", ++drawVersion)
             owner.invalidateAmbient()
         }
-        fun decorate(modifier: Any?): Any = requireNotNull(owner.api.position.invoke(null,
-            owner.api.draw.invoke(null, modifier, drawCallback), positionCallback))
+        fun release() {
+            embedded = false
+            legacy = false
+            lastInput = null
+            material.discardDisplayList()
+            node.discardDisplayList()
+            control.release()
+        }
+
+        fun prepareFrame(source: View, scene: RenderNode) {
+            if (!embedded && !legacy) return
+            val dirty = embedded && control.prepareEmbeddedFrame(source)
+            if (dirty || scene !== lastInput || lastX != owner.sceneBounds.left - bounds.left ||
+                lastY != owner.sceneBounds.top - bounds.top) refresh(source, scene)
+        }
+
+        fun refresh(source: View, scene: RenderNode) {
+            if (recording || (!embedded && !legacy) || bounds.isEmpty || owner.sceneBounds.isEmpty) return
+            recording = true
+            try {
+                lastInput = scene
+                lastX = owner.sceneBounds.left - bounds.left
+                lastY = owner.sceneBounds.top - bounds.top
+                if (embedded) {
+                    control.refreshEmbeddedOutput(source, material, scene, lastX, lastY, owner.sceneVersion)
+                } else {
+                    val canvas = node.beginRecording()
+                    try {
+                        canvas.drawColor(sceneBaseColor)
+                        canvas.translate(lastX - node.left, lastY - node.top)
+                        canvas.drawRenderNode(scene)
+                    } finally { node.endRecording() }
+                }
+            } catch (failure: Exception) {
+                if (!diagnosticWritten) {
+                    diagnosticWritten = true
+                    XposedBridge.log("[LiquidTab/BilibiliCommentGlass] retained material: $failure")
+                }
+                XposedHelpers.callMethod(drawState, "setValue", ++drawVersion)
+            } finally { recording = false }
+        }
+
+        private fun drawEmbedded(source: View, canvas: Canvas, scene: RenderNode, dark: Boolean,
+                                 width: Int, height: Int): Boolean {
+            if (!owner.config.glassmioEnabled || !owner.config.liquidGlassEnabled ||
+                !canvas.isHardwareAccelerated || width <= 0 || height <= 0) return false
+            lastInput = scene
+            lastX = owner.sceneBounds.left - bounds.left
+            lastY = owner.sceneBounds.top - bounds.top
+            material.setPosition(0, 0, width, height)
+            val output = material.beginRecording()
+            embedded = try {
+                control.draw(source, output, owner.config, dark, scene, lastX, lastY,
+                    width, height, signature = owner.sceneVersion)
+            } finally { material.endRecording() }
+            if (embedded) canvas.drawRenderNode(material)
+            return embedded
+        }
+        fun decorate(modifier: Any?): Any = owner.api.decorate(modifier, drawCallback, positionCallback)
 
         fun touch(event: MotionEvent) {
             when (event.actionMasked) {
@@ -573,17 +721,15 @@ internal object BilibiliCommentGlass {
             }
         }
         private fun ambientMatrix(parent: View): Matrix {
-            val origin = IntArray(2)
             parent.getLocationOnScreen(origin)
             val scale = 1f + press * if (circular) .075f else .035f
-            return Matrix().apply {
+            return transform.apply {
                 setScale(scale, scale, bounds.width() / 2f, bounds.height() / 2f)
                 postTranslate(bounds.left - origin[0], bounds.top - origin[1])
             }
         }
         fun excludeInterior(canvas: Canvas, parent: View) {
             if (bounds.isEmpty || owner.view.get()?.isShown != true) return
-            val exterior = Path()
             path.transform(ambientMatrix(parent), exterior)
             canvas.clipOutPath(exterior)
         }
@@ -592,8 +738,10 @@ internal object BilibiliCommentGlass {
             val saved = canvas.save()
             canvas.concat(ambientMatrix(parent))
             owner.view.get()?.let { poseView ->
-                io.github.offlineglass.rendering.PostureGlass.shadow(canvas, poseView,
-                    RectF(0f,0f,bounds.width(),bounds.height())) { canvas.drawRenderNode(ambientNode) }
+                shadowBounds.set(0f, 0f, bounds.width(), bounds.height())
+                io.github.offlineglass.rendering.PostureGlass.shadow(canvas, poseView, shadowBounds) {
+                    canvas.drawRenderNode(ambientNode)
+                }
             }
             canvas.restoreToCount(saved)
         }
@@ -601,11 +749,11 @@ internal object BilibiliCommentGlass {
             XposedHelpers.callMethod(drawState, "getValue")
             val source = owner.view.get() ?: return
             val context = owner.api.context(scope)
-            val canvas = owner.api.canvas.invoke(null, XposedHelpers.callMethod(context, owner.api.canvasName)) as Canvas
+            val canvas = owner.api.unwrapCanvas(owner.api.canvas(context))
             val size = owner.api.size(context)
             val width = Float.fromBits((size shr 32).toInt())
             val height = Float.fromBits(size.toInt())
-            if (width <= 0f || height <= 0f) { XposedHelpers.callMethod(scope, owner.api.drawContentName); return }
+            if (width <= 0f || height <= 0f) { owner.api.drawContent(scope); return }
             val density = source.resources.displayMetrics.density
             val radius = min(width, height) / 2f
             val dark = source.resources.configuration.uiMode and 0x30 == 0x20
@@ -614,27 +762,41 @@ internal object BilibiliCommentGlass {
                 val scale = if (owner.config.liquidGlassEnabled && !owner.config.solidBarEnabled)
                     1f + press * if (circular) .075f else .035f else 1f
                 canvas.scale(scale, scale, width / 2f, height / 2f)
-                shape.set(0f, 0f, width, height)
-                if (circular) { path.reset(); path.addOval(shape, Path.Direction.CW) }
-                else path.setBottomBarSquircle(shape, radius, owner.config.cornerSmoothing)
+                if (shape.right != width || shape.bottom != height || smoothing != owner.config.cornerSmoothing) {
+                    shape.set(0f, 0f, width, height)
+                    smoothing = owner.config.cornerSmoothing
+                    if (circular) { path.reset(); path.addOval(shape, Path.Direction.CW) }
+                    else path.setBottomBarSquircle(shape, radius, smoothing)
+                    ambientDensity = Float.NaN
+                }
+                embedded = false
+                legacy = false
+                if (!owner.config.glassmioEnabled || !owner.config.liquidGlassEnabled || owner.config.solidBarEnabled)
+                    control.release()
                 if (owner.config.solidBarEnabled) {
                     if (node.hasDisplayList()) node.discardDisplayList()
                     if (ambientNode.hasDisplayList()) {
                         ambientNode.discardDisplayList()
-                        ambientSignature = ""
                         owner.invalidateAmbient()
                     }
                     io.github.offlineglass.rendering.PostureGlass.track(source, false)
                     io.github.offlineglass.rendering.FlatGlassSurface.draw(canvas, path, paint,
                         if (dark) Color.rgb(33, 31, 38) else Color.WHITE, dark, density, owner.config.outlineEnabled)
-                    // Domestic DrawWithContent owns both the material and native foreground.
-                    if (!owner.api.international) XposedHelpers.callMethod(scope, owner.api.drawContentName)
+                    owner.api.drawContent(scope)
                     return
                 }
                 val scene = owner.capture()
+                if (scene != null && !bounds.isEmpty && drawEmbedded(source, canvas, scene, dark,
+                        width.roundToInt(), height.roundToInt())) {
+                    if (ambientNode.hasDisplayList()) {
+                        ambientNode.discardDisplayList()
+                        owner.invalidateAmbient()
+                    }
+                    owner.api.drawContent(scope)
+                    return
+                }
                 val ambientPad = (24f * density).roundToInt()
-                val ambientKey = "$width/$height/$dark/${owner.config.cornerSmoothing}"
-                if (ambientKey != ambientSignature) {
+                if (ambientDensity != density || ambientDark != dark || !ambientNode.hasDisplayList()) {
                     val w = width.roundToInt(); val h = height.roundToInt()
                     ambientNode.setPosition(-ambientPad, -ambientPad, w + ambientPad, h + ambientPad)
                     val recording = ambientNode.beginRecording(w + ambientPad * 2, h + ambientPad * 2)
@@ -645,7 +807,8 @@ internal object BilibiliCommentGlass {
                     ambientNode.endRecording()
                     val blur = (if (dark) 6f else 7f) * density
                     ambientNode.setRenderEffect(RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP))
-                    ambientSignature = ambientKey
+                    ambientDensity = density
+                    ambientDark = dark
                     owner.invalidateAmbient()
                 }
                 if (scene != null && canvas.isHardwareAccelerated && !bounds.isEmpty) {
@@ -653,20 +816,18 @@ internal object BilibiliCommentGlass {
                     val pad = NativeBackdropBlur.padding(blurRadius, 26f * density).roundToInt()
                     val w = width.roundToInt(); val h = height.roundToInt()
                     node.setPosition(-pad, -pad, w + pad, h + pad)
-                    val recording = node.beginRecording(w + pad * 2, h + pad * 2)
-                    recording.drawColor(sceneBaseColor)
-                    recording.translate(pad - bounds.left + owner.sceneBounds.left, pad - bounds.top + owner.sceneBounds.top)
-                    recording.drawRenderNode(scene)
-                    node.endRecording()
+                    legacy = true
+                    refresh(source, scene)
                     val postureView = owner.view.get()
                     postureView?.let { io.github.offlineglass.rendering.PostureGlass.sync(
                         lens, it, owner.config.postureEffectsEnabled && owner.config.liquidGlassEnabled && !owner.config.solidBarEnabled,
                         owner.config.liquidViscosity,
                         owner.config.flowHorizontalStrength, owner.config.flowVerticalStrength,
                     ) }
-                    val signature = "$w/$h/$pad/${owner.config.blurRadius}/${owner.config.liquidGlassEnabled}:${owner.config.refractionStrength}"
                     val postureChanged = io.github.offlineglass.rendering.PostureGlass.effectChanged(lens)
-                    if (signature != effectSignature || postureChanged) {
+                    if (postureChanged || effectWidth != width || effectHeight != height || effectDensity != density ||
+                        effectPad != pad || effectBlur != blurRadius || effectLiquid != owner.config.liquidGlassEnabled ||
+                        effectRefraction != owner.config.refractionStrength) {
                         lens.setFloatUniform("size", width, height)
                         lens.setFloatUniform("offset", -pad.toFloat(), -pad.toFloat())
                         lens.setFloatUniform("cornerRadii", radius, radius, radius, radius)
@@ -676,7 +837,13 @@ internal object BilibiliCommentGlass {
                         val blur = NativeBackdropBlur.effect(blurRadius)
                         node.setRenderEffect(if (owner.config.liquidGlassEnabled)
                             RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), blur) else blur)
-                        effectSignature = signature
+                        effectWidth = width
+                        effectHeight = height
+                        effectDensity = density
+                        effectPad = pad
+                        effectBlur = blurRadius
+                        effectLiquid = owner.config.liquidGlassEnabled
+                        effectRefraction = owner.config.refractionStrength
                     }
                     val clip = canvas.save(); canvas.clipPath(path); canvas.clipRect(shape)
                     canvas.drawRenderNode(node); canvas.restoreToCount(clip)
@@ -696,22 +863,9 @@ internal object BilibiliCommentGlass {
                     canvas.drawPath(path, paint)
                     paint.shader = null
                 }
-                XposedHelpers.callMethod(scope, owner.api.drawContentName)
+                owner.api.drawContent(scope)
             } finally { canvas.restoreToCount(saved) }
         }
     }
 
-    private fun updateBounds(coordinates: Any, reference: WeakReference<View>, bounds: RectF, international: Boolean = false) {
-        val packed = coordinates.javaClass.methods.first {
-            (if (international) it.name == "D" else it.name.startsWith("localToWindow-")) && it.parameterTypes.contentEquals(arrayOf(Long::class.javaPrimitiveType))
-        }.invoke(coordinates, 0L) as Long
-        val size = coordinates.javaClass.methods.first { (if (international) it.name == "a" else it.name.startsWith("getSize-")) && it.parameterTypes.isEmpty() }
-            .invoke(coordinates) as Long
-        val view = reference.get() ?: return
-        val location = IntArray(2)
-        view.rootView.getLocationOnScreen(location)
-        val x = Float.fromBits((packed shr 32).toInt()) + location[0]
-        val y = Float.fromBits(packed.toInt()) + location[1]
-        bounds.set(x, y, x + (size shr 32).toInt(), y + size.toInt())
-    }
 }

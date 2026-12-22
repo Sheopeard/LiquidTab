@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.mi_market
 
+import io.github.offlineglass.hook.glasmio.GlasmioMenuMotion
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -344,7 +345,10 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         }
         veil.visibility=if(host.config.enabled)View.VISIBLE else View.GONE
         val status=host.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.statusBars())?.top ?: dp(28f)
-        veil.update(context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+        val source = if (host.config.enabled && host.config.topGradientBlurEnabled && nativePage != null)
+            backdropState.nativeScene(nativePage, index) else null
+        veil.update(source, host.config.topGradientBlurEnabled, host.config.bottomGradientBlurEnabled,
+            context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES,status+dp(if(index in 0..2)110f else 24f),
             (host.top-dp(28f)).coerceAtLeast(0))
         val active = index in 0..2 && host.config.enabled
@@ -739,11 +743,20 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
             cancel()
         }
         menuAnimator = null
+        val morph = GlasmioMenuMotion.enabled(panel.config)
         fun showProgress(progress: Float) {
             menuProgress = progress
-            panel.alpha = progress
-            panel.pivotY = 0f
-            panel.scaleY = 0.88f + 0.12f * progress
+            panel.alpha = progress.coerceIn(0f, 1f)
+            if (morph) {
+                panel.pivotX = (panels[2]?.width ?: dp(40f)) / 2f
+                panel.pivotY = -(panels[2]?.height ?: dp(40f)) / 2f - dp(8f)
+                panel.scaleX = .08f + .92f * progress
+                panel.scaleY = panel.scaleX
+            } else {
+                panel.pivotY = 0f
+                panel.scaleX = 1f
+                panel.scaleY = 0.88f + 0.12f * progress
+            }
             panel.syncOpticalVisibilityCompanions()
             panel.postInvalidateOnAnimation()
         }
@@ -762,8 +775,8 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
         showProgress(menuProgress)
         panel.visibility = View.VISIBLE
         menuAnimator = android.animation.ValueAnimator.ofFloat(menuProgress, target).apply {
-            duration = durationMs
-            interpolator = android.view.animation.DecelerateInterpolator()
+            duration = if (morph) GlasmioMenuMotion.durationMs else durationMs
+            interpolator = if (morph) GlasmioMenuMotion else android.view.animation.DecelerateInterpolator()
             addUpdateListener { showProgress(it.animatedValue as Float) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) = finish()
@@ -981,6 +994,7 @@ internal class MiMarketChrome(private val context: Context, private val backdrop
     }
     private class MaterialAdapter(private val state: AppNavigationState, private val role: Int) : TargetAdapter {
         override val key = "mi-market-chrome-$role"
+        override val menuCornerPercent get() = materials[role].menuCornerPercent
         override fun normalizeConfig(config: GlassConfig) = materialConfig(config, role)
         override val indicatorInteractionPolicy get() = materials[role].indicatorInteractionPolicy
         override val ownsNavigationDrawing = true

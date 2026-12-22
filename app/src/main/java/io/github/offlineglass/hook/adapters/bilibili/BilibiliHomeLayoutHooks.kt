@@ -1,5 +1,7 @@
 package io.github.offlineglass.hook.adapters.bilibili
 
+import io.github.offlineglass.hook.glasmio.TopGradientView
+import io.github.offlineglass.hook.glasmio.GlasmioMenuMotion
 import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
@@ -55,6 +57,16 @@ internal object BilibiliHomeLayoutHooks {
     private const val MAIN = "tv.danmaku.bili.MainActivityV2"
     private val sessions = WeakHashMap<Activity, Session>()
     private val pins = listOf("直播", "推荐", "影视")
+
+    internal fun isSessionDark(view: View): Boolean? {
+        var context: Context? = view.context
+        while (context is android.content.ContextWrapper && context !is Activity) {
+            context = context.baseContext
+        }
+        val activity = context as? Activity ?: return null
+        val session = sessions[activity]?.takeUnless { it.isStopped } ?: return null
+        return session.dark()
+    }
     private val behaviorSetters = HashSet<java.lang.reflect.Method>()
     private val writingBehavior = ThreadLocal<Boolean>()
 
@@ -173,7 +185,7 @@ internal object BilibiliHomeLayoutHooks {
     private class Session(val activity: Activity, val content: FrameLayout, val page: ViewGroup) : ViewTreeObserver.OnPreDrawListener {
         private val overlay = Overlay(activity).apply { clipChildren = false; clipToPadding = false }
         private val topGradient = BilibiliHomeColorGradient(top = true)
-        private val topVeil = View(activity).apply {
+        private val topVeil = TopGradientView(activity).apply {
             background = topGradient
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -505,13 +517,13 @@ internal object BilibiliHomeLayoutHooks {
         private fun update() {
             val now = SystemClock.uptimeMillis()
             if (now - lastConfig > 500L) { config = HookConfigReader.read(activity, activity.packageName); lastConfig = now }
-            active = foreground && config.enabled && config.bilibiliTopBar &&
+            active = foreground && config.enabled &&
                 activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT &&
                 page.isAttachedToWindow && page.isShown && page.getGlobalVisibleRect(visible) &&
                 visible.width() >= content.width * .8f
             if (!active || !bind()) {
                 active = false; overlay.visibility = View.GONE
-                resetSearchPress(resetGeometry = !config.enabled || !config.bilibiliTopBar || !config.feedScrollCollapse)
+                resetSearchPress(resetGeometry = !config.enabled || !config.feedScrollCollapse)
                 closeMenu(); restore(); updateMineInsets(); return
             }
             restoreMineInsets()
@@ -546,7 +558,10 @@ internal object BilibiliHomeLayoutHooks {
                     .filterIsInstance<GlassHostLayout>().firstOrNull { it !in panels }
             }
             val bar = bottomHost?.takeIf { it.width > 0 && it.height > 0 }
-            val searchWidth = glassHostWidthPx(content, 5, config, d).coerceAtMost(content.width)
+            val searchBaseline = glassHostWidthPx(content, 5, config, d).coerceAtMost(content.width)
+            val searchWidth = io.github.offlineglass.hook.fullBottomBarAdjustedWidthPx(
+                searchBaseline, content.width, d, config.fullBarSideMarginPercent,
+            )
             val searchLeft = (content.width - searchWidth) / 2
             val barTop: Int
             val barLeft: Int
@@ -575,15 +590,22 @@ internal object BilibiliHomeLayoutHooks {
             val top = (systemTop - contentPosition[1]).coerceAtLeast(0)
             val dark = dark()
             topGradient.setDark(dark)
+            topVeil.updateBlur(config.topGradientBlurEnabled, page)
+            bottomVeil.visibility = if (config.bottomGradientBlurEnabled) View.INVISIBLE else View.VISIBLE
             bottomGradient.setDark(dark)
-            place(topVeil, 0, 0, content.width, top + h + (BILIBILI_HOME_TOP_FADE_DP * d).roundToInt())
+            val veilHeight = if (config.topGradientBlurEnabled)
+                io.github.offlineglass.hook.glasmio.statusStripHeight(content, contentPosition[1])
+            else top + h + (BILIBILI_HOME_TOP_FADE_DP * d).roundToInt()
+            place(topVeil, 0, 0, content.width, veilHeight)
             place(panels[0], channelLeft - gap - circle, top + (h - circle) / 2, circle, circle)
             panels[1].updateTopBarTabs(sizing)
             place(panels[1], channelLeft, top, channelWidth, h)
             place(panels[2], channelLeft + channelWidth + gap, top + (h - circle) / 2, circle, circle)
             val searchTop = if (config.bilibiliDetachedSearch) barTop else barTop - gap - h
-            val bottomVeilTop = (searchTop - h / 2 - gap).coerceAtLeast(0)
-            place(bottomVeil, 0, bottomVeilTop, content.width, (content.height - bottomVeilTop).coerceAtLeast(1))
+            if (!config.bottomGradientBlurEnabled) {
+                val bottomVeilTop = (searchTop - h / 2 - gap).coerceAtLeast(0)
+                place(bottomVeil, 0, bottomVeilTop, content.width, (content.height - bottomVeilTop).coerceAtLeast(1))
+            }
             val searchDockAction = when {
                 !config.feedScrollCollapse || config.bilibiliDetachedSearch -> null
                 config.detachedPublish -> BilibiliAdapter.PUBLISH_INDEX
@@ -1102,6 +1124,7 @@ internal object BilibiliHomeLayoutHooks {
             overlay.addView(root, FrameLayout.LayoutParams(-1, -1)); root.requestFocus()
             card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(240L)
                 .setInterpolator(android.view.animation.PathInterpolator(.2f, 0f, 0f, 1f))
+                .also { GlasmioMenuMotion.applyTo(it, material.config) }
                 .setUpdateListener { material.invalidate() }
                 .withEndAction {
                     if (menu === root && !menuClosing) {
@@ -1129,6 +1152,9 @@ internal object BilibiliHomeLayoutHooks {
             menuAnimating = true
             card.animate().scaleX(.08f).scaleY(.08f).alpha(0f).setDuration(180L)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.3f))
+                .also { animator -> ((card as? FrameLayout)?.getChildAt(0) as? GlassHostLayout)?.let {
+                    GlasmioMenuMotion.applyTo(animator, it.config)
+                } }
                 .setUpdateListener { menuMaterial?.invalidate() }
                 .withEndAction { remove() }.start()
         }
@@ -1380,6 +1406,7 @@ internal object BilibiliHomeLayoutHooks {
             override val panelHighlightFollowsAllThemes = true
             override val actionOnlyIndices get() = if (state.role == 1) setOf(0) else setOf(0)
             override fun createNavigationState(context: Context): AppNavigationState = state
+            override val menuCornerPercent get() = material.menuCornerPercent
             override fun normalizeConfig(config: GlassConfig) = material.apply(config)
             override val indicatorInteractionPolicy get() = material.indicatorInteractionPolicy
         }

@@ -99,8 +99,9 @@ internal object AppleMusicArtistOptics {
             return (target - center + applied).roundToInt()
         }
     }
-    private val artwork = WeakHashMap<Any, Surface>()
+    private val artwork = java.util.IdentityHashMap<Any, Surface>()
     private val toolbarItems = java.util.IdentityHashMap<Any, Surface>()
+    private val actionLayers = java.util.IdentityHashMap<Any, Surface>()
     private val movingLayouts = java.util.IdentityHashMap<Any, Surface>()
     private val nativePressLayouts = java.util.IdentityHashMap<Any, (Canvas) -> Int>()
     private val nativeToolbarFaces = java.util.IdentityHashMap<Any, () -> Boolean>()
@@ -132,11 +133,13 @@ internal object AppleMusicArtistOptics {
         }?.apply { isAccessible = true }
     }
     fun scaleMovingLayout(layout: Any, wrapper: Any): Pair<Canvas, Int>? {
+        val action = actionLayers[layout]
         val target = movingLayouts[layout]
         val native = nativePressLayouts[layout]
-        if (target == null && native == null) return null
+        val image = if (artwork.isEmpty()) null else artwork[layout]
+        if (action == null && target == null && native == null && image == null) return null
         val canvas = canvasFields.get(wrapper.javaClass)?.get(wrapper) as? Canvas ?: return null
-        val count = target?.scaleLayout(canvas) ?: native?.invoke(canvas) ?: -1
+        val count = action?.drawActionLayer(canvas) ?: image?.positionArtwork(canvas) ?: target?.scaleLayout(canvas) ?: native?.invoke(canvas) ?: -1
         return if (count >= 0) canvas to count else null
     }
     private val layers = WeakHashMap<RenderNode, Layer>()
@@ -184,6 +187,15 @@ internal object AppleMusicArtistOptics {
                 val target = surfaces[param.thisObject] ?: return
                 if (!target.enabled) return
                 val scope = param.args[0]
+                if (target.outerFace && target.grouped) {
+                    bridge.access.read(scope)?.let { (_, width, height) ->
+                        target.updateGeometry(width, height)
+                    }
+                    // Keep Compose content, including live tint and press feedback.
+                    bridge.content.invoke(scope)
+                    param.result = null
+                    return
+                }
                 val (canvas, width, height) = bridge.access.read(scope) ?: return
                 // The follower has no material of its own, even while its
                 // Compose draw bounds are changing during placement.
@@ -195,7 +207,7 @@ internal object AppleMusicArtistOptics {
                     return
                 }
                 if (!target.updateGeometry(width, height)) return
-                if (target.highlightOnly && !target.drawsFlatFace) {
+                if (target.highlightOnly && !target.drawsFlatFace && !target.useGlasmio) {
                     val save = target.scaleForPress(canvas)
                     try {
                         target.drawAlbumFace(canvas)
@@ -254,24 +266,9 @@ internal object AppleMusicArtistOptics {
             covered[node] = surface
         }
         surface.native.placement?.let { installPlacement(it) { if (surface.enabled) surface.shift else 0 } }
-        surface.native.artwork?.takeIf { it.clip == null }?.let { image ->
-            hook(image.draw, object : XC_MethodHook() {
-                private val saved = java.util.IdentityHashMap<MethodHookParam, Pair<Canvas, Int>>()
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val target = artwork[param.thisObject] ?: return
-                    val wrapper = param.args[0] ?: return
-                    val canvas = wrapper.javaClass.declaredFields.singleOrNull { it.type == Canvas::class.java }
-                        ?.apply { isAccessible = true }?.get(wrapper) as? Canvas ?: return
-                    val outline = target.artworkContour ?: return
-                    if (!target.enabled || !target.hasRendered || !canvas.isHardwareAccelerated) return
-                    saved[param] = canvas to canvas.save()
-                    canvas.clipPath(outline)
-                }
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val (canvas, count) = saved.remove(param) ?: return
-                    canvas.restoreToCount(count)
-                }
-            })
+        surface.native.artwork?.let { image ->
+            // The shared LayoutNode draw hook already saves and restores the parent canvas.
+            OverflowDraw.install(image.draw)
             artwork[image.layout] = surface
         }
         surfaces[node] = surface
@@ -310,6 +307,13 @@ internal object AppleMusicArtistOptics {
     }
 
     fun bindToolbarPair(share: Surface, more: Surface) {
+        val first = share.pressLayer
+        val second = more.pressLayer
+        if (first != null && second != null && first.layout !== second.layout &&
+            first.draw == second.draw && share.sharesOwner(more)) {
+            share.claimAction(first)
+            more.claimAction(second)
+        } else ArtistDiagnostics.log("Pair has no distinct action layout branches")
         val left = share.native.toolbarItem ?: return
         val right = more.native.toolbarItem ?: return
         if (left.backdrop === right.backdrop || left.draw != right.draw) return
@@ -413,6 +417,7 @@ internal object AppleMusicArtistOptics {
         try { layer.setRenderEffect(effect) } finally { applyingEffect = false }
     }
 
+
     internal class Surface(
         private val bottom: GlassHostLayout, private val owner: View, val role: Role,
         val native: AppleMusicArtistCompose.Material, val originalBounds: Rect,
@@ -436,7 +441,7 @@ internal object AppleMusicArtistOptics {
         private val ambientFace = RectF()
 
         fun attachShadow() {
-            if (role == Role.CARD) return
+            if (role == Role.CARD && !retainArtist) return
             ambient = AppleMusicControlAmbient(owner).also { it.attach() }
         }
         private var width = 0f
@@ -476,8 +481,56 @@ internal object AppleMusicArtistOptics {
         private var initialBackdropRetries = 0
         private var hasDrawnBackdrop = false
 
+        var outerFace = false
+            private set
+        private val glyphClip = Path()
+
+        fun claimAction(layer: AppleMusicArtistCompose.PressLayer) {
+            if (actionLayers.put(layer.layout, this) !== this) invalidateAppearance()
+        }
+
+        private fun releaseAction() {
+            pressLayer?.let { if (actionLayers[it.layout] === this) actionLayers.remove(it.layout) }
+            outerFace = false
+        }
+
+        // The layout hook runs in parent coordinates, outside the native circle.
+        // Draw the glass once here, then admit only the central glyph from each
+        // native branch. The hook restores the canvas after that LayoutNode.
+        fun drawActionLayer(canvas: Canvas): Int? {
+            outerFace = false
+            if (!enabled || !grouped) return null
+            val parent = pressLayer?.parentBounds?.invoke() ?: return null
+            val frame = faceBounds() ?: return null
+            val cx = frame.centerX() - parent.left
+            val cy = frame.centerY() - parent.top
+            val diameter = if (faceWidth > 0f) faceWidth else
+                (native.drawBounds?.invoke() ?: frame).width()
+            if (diameter <= 0f || !updateGeometry(diameter, diameter)) return null
+            val checkpoint = canvas.save()
+            try {
+                scaleLayout(canvas)
+                if (!groupBackgroundOwned) {
+                    val origin = canvas.save()
+                    canvas.translate(cx - diameter / 2f + groupLeft, cy - diameter / 2f)
+                    drawSolid(canvas)
+                    canvas.restoreToCount(origin)
+                }
+                glyphClip.rewind()
+                glyphClip.addCircle(cx, cy, min(diameter * .39f, 15f * density), Path.Direction.CW)
+                canvas.clipPath(glyphClip)
+                outerFace = true
+                return checkpoint
+            } catch (failure: Exception) {
+                canvas.restoreToCount(checkpoint)
+                ArtistDiagnostics.log("Action layer rejected: " + failure.javaClass.simpleName)
+                return null
+            }
+        }
+
         fun groupWith(partner: Surface?) {
             if (groupPartner === partner) return
+            releaseAction()
             groupPartner = partner
             ArtistDiagnostics.log("top group leader=$role partner=${partner?.role}")
             width = 0f
@@ -487,6 +540,7 @@ internal object AppleMusicArtistOptics {
 
         fun groupUnder(leader: Surface?) {
             if (groupLeader === leader) return
+            releaseAction()
             groupLeader = leader
             invalidateAppearance()
         }
@@ -562,7 +616,9 @@ internal object AppleMusicArtistOptics {
 
         private fun refreshShadow(dark: Boolean) {
             val shadow = ambient ?: return
-            val face = if (enabled && faceWidth > 0f && !groupBackgroundOwned) faceBounds()?.let {
+            val direct = retainArtist && useGlasmio && !lensUnavailable
+            val show = if (config.glassmioEnabled) direct else role != Role.CARD
+            val face = if (show && enabled && faceWidth > 0f && !groupBackgroundOwned) faceBounds()?.let {
                 ambientFace.set(it.left + groupLeft, it.top, it.left + groupLeft + width, it.top + height)
                 ambientFace
             } else null
@@ -572,22 +628,28 @@ internal object AppleMusicArtistOptics {
         fun updateSources(provider: () -> List<AppleMusicArtistCompose.Source>) { sourceProvider = provider }
         val hasRendered get() = drawn
         val contour = Path()
-        val artworkContour = native.artwork?.let { image ->
-            val radius = maxOf(image.radiusX, image.radiusY)
-            if (min(image.radiusX, image.radiusY) > 0f && radius > 0f) {
-                // Scale each corner independently and leave its tangent center aligned
-                // with the corresponding corner of the outer frame.
-                val path = Path()
-                val scale = image.radiusY / image.radiusX
+        private var artworkContour: Path? = null
+        private var glassCorners = false
+        private var glassShape: androidx.compose.ui.graphics.Shape? = null
+
+        fun positionArtwork(canvas: Canvas): Int {
+            val image = native.artwork ?: return -1
+            if (!enabled || !canvas.isHardwareAccelerated) return -1
+            val save = canvas.save()
+            canvas.translate(image.offsetX, 0f)
+            if (image.clip == null) {
                 val rect = image.rect
-                path.setBottomBarSquircle(RectF(0f, 0f, rect.width(), rect.height() / scale),
-                    image.radiusX, -1f)
-                path.transform(android.graphics.Matrix().apply {
-                    setScale(1f, scale)
-                    postTranslate(rect.left, rect.top)
-                })
-                path
-            } else null
+                val path = artworkContour ?: (if (useGlasmio) {
+                    AppleMusicArtistCorners.glassPath(rect.width(), rect.height(), image.radius)
+                } else Path().apply {
+                    setBottomBarSquircle(RectF(0f, 0f, rect.width(), rect.height()), image.radius, -1f)
+                }).also {
+                    it.offset(rect.left, rect.top)
+                    artworkContour = it
+                }
+                canvas.clipPath(path)
+            }
+            return save
         }
         private val solidLayerState = lazy { RenderNode("LiquidTab-AppleMusic-artist-solid") }
         private val solidLayer by solidLayerState
@@ -610,7 +672,17 @@ internal object AppleMusicArtistOptics {
         val enabled get() = owner.isAttachedToWindow && owner.isShown &&
             config.enabled
         val drawsFlatFace get() = !config.liquidGlassEnabled || config.solidBarEnabled
-        val drawsOwnFace get() = native.solid || drawsFlatFace
+        private val glass = io.github.offlineglass.hook.glasmio.GlasmioControls()
+        private var glassRevision = 0L
+        private var lastPageTint = Float.NaN
+        private val retainArtist = !albumDetail && !settingsBack
+        private var artistLens: AppleMusicArtistLens? = null
+        private var lensUnavailable = false
+        private var outside = false
+        private var lastSourceCount = -1
+        private val visibleSources = ArrayList<AppleMusicArtistCompose.Source>(3)
+        val useGlasmio get() = config.glassmioEnabled && config.backdropCapture && !drawsFlatFace
+        val drawsOwnFace get() = native.solid || drawsFlatFace || useGlasmio
 
         private data class EffectKey(
             val width: Int, val height: Int, val blur: Float,
@@ -620,16 +692,30 @@ internal object AppleMusicArtistOptics {
         fun refresh(revision: Long = PostureGlass.revision(owner, config.postureEffectsEnabled),
             dark: Boolean = bottom.isDarkGlass(), light: Int = lightDirection(owner, config.postureEffectsEnabled)) {
             refreshShadow(dark)
-            native.frameClip?.update(enabled)
-            native.artwork?.clip?.update(enabled)
-            val appearanceChanged = lastConfig !== config || lastDark != dark || lastLight != light
+            val cardGlass = role == Role.CARD && useGlasmio
+            native.frameClip?.update(enabled, cardGlass)
+            native.artwork?.clip?.update(enabled, cardGlass)
+            val retained = retainArtist && useGlasmio
+            val appearanceChanged = lastConfig !== config || lastDark != dark || (!retained && lastLight != light)
+            if (useGlasmio) {
+                val fraction = if (role == Role.PLAY) 1f else tintFraction()
+                if (retained && !lensUnavailable) {
+                    if (drawn && lastPageTint != fraction && role.fixed) invalidate()
+                    if (!groupBackgroundOwned) refreshArtistOutput(dark, fraction)
+                } else if (glass.prepareEmbeddedFrame(owner) || lastPageTint != fraction) invalidate()
+                lastPageTint = fraction
+            } else if (!lastPageTint.isNaN()) {
+                lastPageTint = Float.NaN
+                dropOutput()
+                glass.release()
+            }
             val poseChanged = poseRevision != revision
             lastConfig = config
             lastDark = dark
             lastLight = light
             poseRevision = revision
             if (drawn && appearanceChanged) invalidateAppearance()
-            else if (drawn && !highlightOnly && poseChanged && config.postureEffectsEnabled) invalidate()
+            else if (drawn && !retained && !highlightOnly && poseChanged && config.postureEffectsEnabled) invalidate()
             val placement = native.placement ?: return
             if (settingsBack) {
                 if (width <= 0f) return
@@ -646,8 +732,8 @@ internal object AppleMusicArtistOptics {
             }
             if (!role.top || width == 0f || bottom.width <= 0 || !bottom.isShown) return
             bottom.getLocationOnScreen(location)
-            val left = location[0]
-            val right = left + bottom.width
+            val left = location[0] + bottom.bottomBarReferenceLeftOffset
+            val right = left + bottom.bottomBarReferenceWidth
             if (grouped || standaloneToolbar) {
                 val frame = faceBounds() ?: return
                 val partner = groupPartner
@@ -683,6 +769,7 @@ internal object AppleMusicArtistOptics {
         }
 
         fun reset() {
+            outside = true
             cachedKey = null
             poseRevision = Long.MIN_VALUE
             lastConfig = null
@@ -690,6 +777,9 @@ internal object AppleMusicArtistOptics {
         }
 
         fun releaseResources() {
+            releaseAction()
+            dropOutput()
+            glass.release()
             ambient?.close()
             ambient = null
             if (rimRecording.isInitialized()) rimRecording.value.discardDisplayList()
@@ -712,6 +802,7 @@ internal object AppleMusicArtistOptics {
         fun invalidate() {
             if (owner.isAttachedToWindow) runCatching {
                 native.invalidate()
+                if (outerFace) pressLayer?.invalidate?.invoke()
             }
         }
 
@@ -719,7 +810,7 @@ internal object AppleMusicArtistOptics {
             invalidate()
             // The toolbar can retain its outer clipped recording even when
             // the inner background is dirty. A press also dirties this layer.
-            if (role.top && owner.isAttachedToWindow) pressLayer?.invalidate?.invoke()
+            if (role.top && !outerFace && owner.isAttachedToWindow) pressLayer?.invalidate?.invoke()
         }
 
         fun updateGeometry(nativeWidth: Float, h: Float): Boolean {
@@ -742,7 +833,11 @@ internal object AppleMusicArtistOptics {
             }
             val w = nativeWidth + abs(extension)
             val offset = min(0f, extension)
-            if (w != width || h != height || groupLeft != offset) {
+            val continuous = role == Role.CARD && useGlasmio
+            if (w != width || h != height || groupLeft != offset || continuous != glassCorners) {
+                glassCorners = continuous
+                artworkContour = null
+                glassShape = null
                 groupLeft = offset
                 if (partner != null) ArtistDiagnostics.log("top capsule ${w}x$h extension=$extension")
                 width = w
@@ -754,7 +849,8 @@ internal object AppleMusicArtistOptics {
                 }
                 contour.rewind()
                 val rect = RectF(0f, 0f, w, h)
-                if (role == Role.CARD || role.albumAction || partner != null) contour.setBottomBarSquircle(rect, radius, -1f)
+                if (continuous) contour.set(AppleMusicArtistCorners.glassPath(w, h, radius))
+                else if (role == Role.CARD || role == Role.SEARCH || role.albumAction || partner != null) contour.setBottomBarSquircle(rect, radius, -1f)
                 else contour.addOval(rect, Path.Direction.CW)
                 refreshShadow(bottom.isDarkGlass())
                 cachedKey = null
@@ -828,6 +924,132 @@ internal object AppleMusicArtistOptics {
             return result
         }
 
+        private fun dropOutput() {
+            artistLens?.release()
+            artistLens = null
+            lensUnavailable = false
+            outside = false
+            visibleSources.clear()
+        }
+
+        private fun glassBounds(): RectF? {
+            if (groupPartner == null && !standaloneToolbar && !(role.top && retainArtist && useGlasmio))
+                return native.bounds()
+            val bounds = faceBounds() ?: return null
+            sampleBounds.set(bounds.left + groupLeft, bounds.top, bounds.left + groupLeft + width, bounds.top + height)
+            return sampleBounds
+        }
+
+        private fun sourcesAt(bounds: RectF?): List<AppleMusicArtistCompose.Source> {
+            visibleSources.clear()
+            if (bounds == null) return visibleSources
+            val pad = 22f * density
+            for (area in sourceProvider()) {
+                if (area.node.width > owner.width * .55f && area.x < bounds.left + width + pad &&
+                    area.x + area.node.width > bounds.left - pad && area.y < bounds.top + height + pad &&
+                    area.y + area.node.height > bounds.top - pad && visibleSources.none { it.node === area.node })
+                    visibleSources.add(area)
+            }
+            return visibleSources
+        }
+
+        // Keep the same input node even when the Haze layer has not arrived yet.
+        // HWUI tracks the referenced live nodes. Only their local transform, identity
+        // or extent requires a new recording, not a scroll of the entire row.
+        private fun recordInput(bounds: RectF?, layers: List<AppleMusicArtistCompose.Source>): Boolean {
+            val w = width.roundToInt()
+            val h = height.roundToInt()
+            val x = bounds?.left ?: 0f
+            val y = bounds?.top ?: 0f
+            val page = if (standaloneToolbar) toolbarPageColor() else Color.TRANSPARENT
+            if (recordingScale == 1f && solidLayer.hasDisplayList() && solidLayer.width == w &&
+                solidLayer.height == h && recordedPageColor == page && recordedSources.size == layers.size &&
+                layers.indices.all { i ->
+                    val area = layers[i]
+                    val old = recordedSources[i]
+                    old.node === area.node && old.width == area.node.width && old.height == area.node.height &&
+                        old.x == area.x - x - area.node.left && old.y == area.y - y - area.node.top
+                }) return false
+            solidLayer.setPosition(0, 0, w, h)
+            if (lastSolidEffect != null) {
+                solidLayer.setRenderEffect(null)
+                lastSolidEffect = null
+            }
+            val next = layers.map { RecordedSource(it.node, it.x - x - it.node.left,
+                it.y - y - it.node.top, it.node.width, it.node.height) }
+            val recording = solidLayer.beginRecording()
+            try {
+                if (standaloneToolbar) recording.drawColor(page)
+                for (area in next) {
+                    val save = recording.save()
+                    recording.translate(area.x, area.y)
+                    recording.drawRenderNode(area.node)
+                    recording.restoreToCount(save)
+                }
+            } finally { solidLayer.endRecording() }
+            recordedSources = next
+            recordedPageColor = page
+            recordingScale = 1f
+            glassRevision++
+            if (retainArtist && lastSourceCount != next.size) {
+                lastSourceCount = next.size
+                ArtistDiagnostics.log("Glasmio $role ${w}x$h sources=${next.size} continuous=$glassCorners " +
+                    next.joinToString { "${System.identityHashCode(it.node)}:${it.width}x${it.height}" })
+            }
+            return true
+        }
+
+        private fun refreshArtistOutput(dark: Boolean, tint: Float) {
+            val lens = artistLens ?: return
+            val bounds = glassBounds() ?: return
+            if (bounds.bottom <= 0f || bounds.top >= owner.rootView.height) {
+                outside = true
+                return
+            }
+            val moved = recordInput(bounds, sourcesAt(bounds))
+            // Haze redraws into the same GraphicsLayer. Never treat unchanged
+            // transforms as proof that its contents are static.
+            val changed = owner.isDirty || moved || outside || lastDark != dark
+            outside = false
+            if (changed || lens.needsMaterial(dark, tint)) {
+                runCatching { lens.update(solidLayer, dark, tint, changed) }
+                    .onFailure { rejectLens(it); invalidate() }
+            }
+        }
+
+        private fun rejectLens(error: Throwable) {
+            dropOutput()
+            lensUnavailable = true
+            ArtistDiagnostics.log("Glasmio $role filtered control unavailable: ${error.message}")
+        }
+
+        private fun drawGlass(canvas: Canvas, fraction: Float, changed: Boolean): Boolean {
+            val w = width.roundToInt()
+            val h = height.roundToInt()
+            val dark = bottom.isDarkGlass()
+            if (retainArtist && !lensUnavailable) {
+                try {
+                    var current = artistLens
+                    if (current == null || current.width != w || current.height != h ||
+                        current.radius != radius || current.density != density) {
+                        current?.release()
+                        current = AppleMusicArtistLens(w, h, radius, density)
+                        artistLens = current
+                        ArtistDiagnostics.log("Glasmio filtered $role ${w}x$h")
+                    }
+                    current.update(solidLayer, dark, fraction, changed || owner.isDirty)
+                    current.draw(canvas)
+                    return true
+                } catch (error: Throwable) {
+                    rejectLens(error)
+                }
+            }
+            val shape = glassShape ?: io.github.offlineglass.ui.BottomBarSquircleShape(
+                androidx.compose.foundation.shape.CornerSize(radius), -1f).also { glassShape = it }
+            return glass.draw(owner, canvas, config, dark, solidLayer.takeIf { recordedSources.isNotEmpty() },
+                0f, 0f, w, h, signature = glassRevision, contour = shape, pageTint = fraction)
+        }
+
         fun drawSolid(canvas: Canvas): Boolean {
             if (config.solidBarEnabled) {
                 val dark = bottom.isDarkGlass()
@@ -843,16 +1065,24 @@ internal object AppleMusicArtistOptics {
                 onRendered()
                 return true
             }
-            val bounds = if (groupPartner != null || standaloneToolbar) faceBounds()?.let {
-                sampleBounds.set(it.left + groupLeft, it.top, it.left + groupLeft + width, it.top + height)
-                sampleBounds
-            } else native.bounds()
-            val pad = 22f * density
-            val layers = if (bounds == null) emptyList() else sourceProvider().asSequence().filter { area ->
-                area.node.width > owner.width * 0.55f && area.x < bounds.left + width + pad &&
-                    area.x + area.node.width > bounds.left - pad && area.y < bounds.top + height + pad &&
-                    area.y + area.node.height > bounds.top - pad
-            }.distinctBy { it.node }.toList()
+            val bounds = glassBounds()
+            val layers = sourcesAt(bounds)
+            if (useGlasmio && canvas.isHardwareAccelerated) {
+                val changed = recordInput(bounds, layers)
+                val fraction = if (role == Role.PLAY) 1f else tintFraction().coerceIn(0f, 1f)
+                if (drawGlass(canvas, fraction, changed)) {
+                    if (role.fixed || role.albumAction) native.color()?.let { color ->
+                        val opacity = if (role == Role.PLAY) .86f else
+                            1f - io.github.offlineglass.hook.adapters.xhs.XhsGlassFace.transparency / 100f
+                        tintPaint.color = ColorUtils.setAlphaComponent(color,
+                            (Color.alpha(color) * opacity * fraction).roundToInt().coerceIn(0, 255))
+                        canvas.drawPath(contour, tintPaint)
+                    }
+                    if (retainArtist) drawPressLight(canvas)
+                    onRendered()
+                    return true
+                }
+            }
             if (bounds != null && layers.isNotEmpty()) {
                 drawSolidBackdrop(canvas, bounds, layers)
                 hasDrawnBackdrop = true
@@ -874,7 +1104,10 @@ internal object AppleMusicArtistOptics {
         fun drawFinish(canvas: Canvas) {
             val liquid = config.liquidGlassEnabled && !config.solidBarEnabled
             if (liquid || config.outlineEnabled) drawRim(canvas)
-            if (!liquid) return
+            if (liquid) drawPressLight(canvas)
+        }
+
+        private fun drawPressLight(canvas: Canvas) {
             val pressLight = if (albumDetail) detailStrength else 1f
             if (pressure > .001f && pressLight > 0f) {
                 val p = (pressure.coerceAtMost(1f) * pressLight).coerceAtMost(1f)

@@ -1,5 +1,6 @@
 package io.github.offlineglass.hook.adapters.xhs
 
+import io.github.offlineglass.hook.glasmio.TopGradientView
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -133,7 +134,7 @@ internal object XhsTopBar {
         private var settledRecovery: Runnable? = null
         private val foregroundUpdate = Runnable { if (!stopped) recoverForegroundMaterial() }
         private fun foreground(): Boolean = activity.hasWindowFocus() && root.windowVisibility == View.VISIBLE &&
-            overlay.isShown && nativeTabs.isShown && config.enabled && config.xhsTopBar
+            overlay.isShown && nativeTabs.isShown && config.enabled
         private fun recoverForegroundMaterial() {
             val active = foreground()
             if (!active) {
@@ -163,7 +164,7 @@ internal object XhsTopBar {
                     }
             }.also { root.postDelayed(it, 64L) }
         }
-        private val topGradient = View(activity).apply {
+        private val topGradient = TopGradientView(activity).apply {
             isClickable = false; isFocusable = false; translationZ = -1f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -368,7 +369,7 @@ internal object XhsTopBar {
                     selected = { if (role == 1) selection.coerceAtLeast(0) else 0 },
                     onSelect = if (role == 1) { index ->
                         val target = nativeCells.getOrNull(index)
-                        if (ready && !stopped && config.enabled && config.xhsTopBar &&
+                        if (ready && !stopped && config.enabled &&
                             target?.isAttachedToWindow == true && target.isEnabled && target.rootView === root) {
                             XhsTopBinding.spacer(channelSheet())?.let(::click)
                             if (nativeCells.getOrNull(index) !== target || !target.isAttachedToWindow ||
@@ -389,7 +390,7 @@ internal object XhsTopBar {
                 configPending = true; configAt = now
                 worker.execute {
                     val value = runCatching { HookConfigReader.read(activity, activity.packageName) }.getOrNull()
-                    root.post { if (!stopped && value != null) { config = value; root.invalidate() }; configPending = false }
+                    root.post { if (!stopped && value != null && (!config.glassmioEnabled || value != config)) { config = value; root.invalidate() }; configPending = false }
                 }
             }
             // Layout events are hints, not permission to rescan for every
@@ -402,7 +403,7 @@ internal object XhsTopBar {
             var visible = nativeTabs.isShown
             while (parent != null && parent !== root) { if (parent.alpha < .01f) visible = false; parent = parent.parent as? View }
             val home = homeTab?.takeIf { it.isAttachedToWindow }
-            if (!config.enabled || !config.xhsTopBar) {
+            if (!config.enabled) {
                 overlay.visibility = View.GONE; restoreNative(); return true
             }
             if (scanned || !marketBackdrop.discovered) marketBackdrop.discover()
@@ -478,6 +479,7 @@ internal object XhsTopBar {
         }
         fun updateStatusGradient() {
             // Bilibili/YouTube's curve and extent, with peak alpha reduced from 242 to 160.
+            topGradient.updateBlur(config.topGradientBlurEnabled, null, if (config.topGradientBlurEnabled) backdrop.views() else null)
             if (gradientNight != night) {
                 topGradient.background = XhsTopTheme.statusGradient(night)
                 gradientNight = night

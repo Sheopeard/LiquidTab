@@ -14,6 +14,8 @@ import io.github.offlineglass.hook.adapters.TargetAdapter
 /** Domestic Bilibili's app-owned bottom navigation policy and artwork. */
 internal object BilibiliAdapter : TargetAdapter {
     override val key = "bilibili"
+    override val glasmioTabLabels get() = targetSpec.entryLabels
+    override val staticGlasmioArtwork = true
     override val homeOnlyNavigation: Boolean get() = io.github.offlineglass.BuildConfig.BETA_BUILD
     override fun installHooks(
         lpparam: io.github.offlineglass.hook.compat.callbacks.XC_LoadPackage.LoadPackageParam,
@@ -31,11 +33,19 @@ internal object BilibiliAdapter : TargetAdapter {
             "shop dormancy" to { BilibiliShopDormancy.install(lpparam.classLoader) },
             "splash" to { BilibiliSplashHooks.install(lpparam.classLoader) },
             "comment chrome" to { BilibiliCommentChromeHooks.install(lpparam.classLoader) },
-            "detail insets" to { BilibiliDetailInsetsHooks.install(lpparam.classLoader) },
+            "detail insets" to {
+                val host = BilibiliCommentBinding.viewport
+                BilibiliDetailInsetsHooks.install(lpparam.classLoader, nativeCommentViewport = { host?.isInstance(it) == true })
+                if (host != null) {
+                    BilibiliDetailInsetsHooks.bindCommentViewportDispatch(host)
+                    BilibiliDetailInsetsHooks.bindCompatViewportReader(lpparam.classLoader, host)
+                }
+            },
             "comment viewport" to { BilibiliCommentViewportHooks.install(lpparam.classLoader) },
             "story comments" to { BilibiliStoryCommentHooks.install(lpparam.classLoader) },
             "story video viewport" to { BilibiliStoryVideoViewport.install(lpparam.classLoader) },
             "playlist glass" to { BilibiliPlaylistGlassHooks.install() },
+            "search page" to { BilibiliSearchPage.install() },
             "home layout" to { BilibiliHomeLayoutHooks.install(lpparam.classLoader) },
             "home feed edges" to { BilibiliHomeFeedEdges.install(lpparam.classLoader, spec.packageName) },
         ).forEach { (name, install) ->
@@ -44,9 +54,13 @@ internal object BilibiliAdapter : TargetAdapter {
     }
     override fun acceptPushedConfig(config: GlassConfig): Boolean {
         BilibiliHomeFeedEdges.configChanged("tv.danmaku.bili", config)
+        BilibiliSearchPage.configChanged(config)
         return false
     }
     override val ownsNavigationFinding = true
+    override fun configureNavigationInsets(decor: View, enabled: Boolean) {
+        if (!io.github.offlineglass.BuildConfig.BETA_BUILD) BilibiliMainInsets.configure(decor, enabled)
+    }
     override val recheckNavigationBindingOnLayout = true
     override val keepNavigationOverlayOnTop = true
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean = isHomeNavigation(navigation)
@@ -78,7 +92,7 @@ internal object BilibiliAdapter : TargetAdapter {
     override val usesNavigationOpticalMix = true
     override val persistentNavigationOpticalMix = true
     private fun detachedActionIndex(config: GlassConfig): Int? = when {
-        config.bilibiliTopBar && config.bilibiliDetachedSearch && config.hiddenMask and 31 != 0 -> SEARCH_INDEX
+        config.bilibiliDetachedSearch && config.hiddenMask and 31 != 0 -> SEARCH_INDEX
         config.detachedPublish && config.hiddenMask and (1 shl PUBLISH_INDEX) == 0 -> PUBLISH_INDEX
         else -> null
     }
@@ -134,7 +148,6 @@ internal object BilibiliAdapter : TargetAdapter {
             rect, targetWidth, targetHeight, android.graphics.Rect(0, 0, targetWidth, targetHeight),
         )
     }
-
     override fun screenReferenceHeight(rootHeight: Int?, displayHeight: Int): Int =
         maxOf(rootHeight ?: 0, displayHeight)
 

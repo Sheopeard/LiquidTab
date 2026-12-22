@@ -1,4 +1,4 @@
-package io.github.offlineglass.hook.adapters.pdd
+﻿package io.github.offlineglass.hook.adapters.pdd
 
 import android.graphics.Bitmap
 import android.graphics.BlendMode

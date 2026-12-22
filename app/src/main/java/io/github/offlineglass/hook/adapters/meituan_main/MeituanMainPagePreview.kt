@@ -1,9 +1,9 @@
 package io.github.offlineglass.hook.adapters.meituan_main
 
+import io.github.offlineglass.rendering.snapshotRenderNode
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.HardwareRenderer
 import android.graphics.Paint
 import android.graphics.RenderNode
 import android.os.Handler
@@ -66,10 +66,6 @@ internal class MeituanMainPagePreview(private val host: GlassHostLayout, private
             host.postDelayed(saveDisk, delay)
         }
     }
-    private val snapshot = runCatching {
-        HardwareRenderer::class.java.getDeclaredMethod("createHardwareBitmap", RenderNode::class.java,
-            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).apply { isAccessible = true }
-    }.getOrNull()
     private var transition = 0
     private var commitObserver: android.view.ViewTreeObserver? = null
     private var commitCallback: Runnable? = null
@@ -285,7 +281,7 @@ internal class MeituanMainPagePreview(private val host: GlassHostLayout, private
             captureEpoch++
             capturedEpoch = -1
         }
-        if (snapshot == null || target >= 0 || capturePending || capturedEpoch == captureEpoch ||
+        if (target >= 0 || capturePending || capturedEpoch == captureEpoch ||
             page == null || page === overlay || !host.hasWindowFocus() || !page.isShown) return
         val readyAt = eligibleAt
         if (now < readyAt || host.adapterNavigationAnimationRunning) {
@@ -318,7 +314,7 @@ internal class MeituanMainPagePreview(private val host: GlassHostLayout, private
         canvas.drawRenderNode(node)
         // The cart checkout lives outside the native page. Include its glass
         // in the still, but never include the moving bottom navigation itself.
-        if (index == 3) (host.parent as? ViewGroup)?.let { parent ->
+        if (index == MeituanMainTabContract.CART) (host.parent as? ViewGroup)?.let { parent ->
             for (i in 0 until parent.childCount) {
                 val child = parent.getChildAt(i)
                 if (child is MeituanMainCartLiquidButtons && child.isShown) runCatching {
@@ -339,7 +335,7 @@ internal class MeituanMainPagePreview(private val host: GlassHostLayout, private
         val handler = background()
         handler.post {
             val bitmap = if (transitionBusy) null else runCatching {
-                snapshot?.invoke(null, frozenInput, frozenInput.width, frozenInput.height) as? Bitmap
+                snapshotRenderNode(frozenInput, frozenInput.width, frozenInput.height)
             }.getOrNull()
             host.post {
                 capturePending = false

@@ -11,11 +11,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalView
+import io.github.neoruaa.glasmio.ui.GlasmioGroupedList
+import io.github.neoruaa.glasmio.ui.GlasmioListRowText
 import io.github.offlineglass.ui.ios.LiquidSlider
 import io.github.offlineglass.ui.ios.LiquidToggle
 import top.yukonga.miuix.kmp.basic.CardColors
@@ -29,6 +32,10 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 // Manager-only state: never included in target-app rendering configuration.
 internal val LocalIosStyle = staticCompositionLocalOf { false }
 internal val LocalIosDark = staticCompositionLocalOf { false }
+internal val LocalIosAccentColor = staticCompositionLocalOf<Color?> { null }
+
+internal fun managerGlassTintAlpha(lightAlpha: Float): Float = lightAlpha.coerceIn(0f, 0.80f)
+
 internal val LocalIosSmoothing = staticCompositionLocalOf { -1f }
 internal val LocalIosCardBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 internal class IosCaptureState {
@@ -41,12 +48,20 @@ internal val LocalIosCaptureState = staticCompositionLocalOf<IosCaptureState?> {
 // headline1 size / Medium title, body2 size / normal secondary description.
 @Composable
 internal fun ManagerCardTitle(text: String, modifier: Modifier = Modifier) {
+    if (LocalDemoScene.current != null) {
+        DemoSurface { GlasmioListRowText(managerText(text), modifier, maxLines = Int.MAX_VALUE) }
+        return
+    }
     Text(text, modifier = modifier, fontSize = MiuixTheme.textStyles.headline1.fontSize,
         fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, color = MiuixTheme.colorScheme.onSurface)
 }
 
 @Composable
 internal fun ManagerCardDescription(text: String, modifier: Modifier = Modifier) {
+    if (LocalDemoScene.current != null) {
+        DemoSurface { GlasmioListRowText(managerText(text), modifier, secondary = true, maxLines = Int.MAX_VALUE) }
+        return
+    }
     Text(text, modifier = modifier, fontSize = MiuixTheme.textStyles.body2.fontSize,
         fontWeight = androidx.compose.ui.text.font.FontWeight.Normal, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
 }
@@ -66,12 +81,14 @@ internal fun ManagerBottomBarVisibility(visible: Boolean, heightDp: Float, conte
 internal fun ManagerFeedbackMaterialSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boolean = true) {
     ExcludeControlCardTilt()
     val view = LocalView.current
-    androidx.compose.material3.Switch(checked = checked, enabled = enabled, onCheckedChange = { next ->
+    val change: (Boolean) -> Unit = { next ->
         if (enabled && next != checked) {
             view.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
             onCheckedChange(next)
         }
-    })
+    }
+    if (LocalDemoScene.current != null) DemoSurface { DemoSwitch(checked, change, enabled = enabled) }
+    else androidx.compose.material3.Switch(checked = checked, enabled = enabled, onCheckedChange = change)
 }
 
 internal fun Modifier.excludeIosGlassFromCapture(state: IosCaptureState?): Modifier =
@@ -87,7 +104,9 @@ internal fun ManagerStyleSwitch(checked: Boolean, onCheckedChange: (Boolean) -> 
             onCheckedChange(next)
         }
     }
-    if (LocalIosStyle.current) {
+    if (LocalDemoScene.current != null) {
+        DemoSurface { DemoSwitch(checked, onChange) }
+    } else if (LocalIosStyle.current) {
         LiquidToggle(selected = { checked }, onSelect = onChange, modifier = Modifier.size(64.dp, 44.dp))
     } else {
         top.yukonga.miuix.kmp.basic.Switch(checked = checked, onCheckedChange = onChange)
@@ -97,7 +116,7 @@ internal fun ManagerStyleSwitch(checked: Boolean, onCheckedChange: (Boolean) -> 
 @Composable
 internal fun ManagerStyleCard(
     modifier: Modifier = Modifier,
-    colors: CardColors = CardDefaults.defaultColors(),
+    colors: CardColors? = null,
     allowTilt: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -108,12 +127,17 @@ internal fun ManagerStyleCard(
     val cardContent: @Composable ColumnScope.() -> Unit = {
         CompositionLocalProvider(LocalCardFeedbackPolicies provides policies) { content() }
     }
+    if (LocalDemoScene.current != null && colors == null) {
+        DemoSurface { GlasmioGroupedList(modifier = feedbackModifier, content = cardContent) }
+        return
+    }
+    val palette = colors ?: CardDefaults.defaultColors()
     if (!LocalIosStyle.current) {
-        top.yukonga.miuix.kmp.basic.Card(modifier = feedbackModifier, colors = colors, content = cardContent)
+        top.yukonga.miuix.kmp.basic.Card(modifier = feedbackModifier, colors = palette, content = cardContent)
     } else {
         // Exactly the shared bar's continuous path, not merely a round-rect.
         val smoothing = LocalIosSmoothing.current
-        val shape = remember(smoothing) { BottomBarSquircleShape(CornerSize(22.dp), smoothing) }
+        val shape = if (LocalDemoScene.current != null) demoCardShape else remember(smoothing) { BottomBarSquircleShape(CornerSize(22.dp), smoothing) }
         // Capture the full opaque card background separately from the controls.
         // Sampling a 6dp track leaves the enlarged glass thumb mostly outside
         // its source texture, producing black/transparent regions on press.
@@ -121,7 +145,7 @@ internal fun ManagerStyleCard(
         // One owner records the source and registers its coordinates. Do not
         // attach another layerBackdrop or manually overwrite its GraphicsLayer.
         val cardBackdrop = rememberLayerBackdrop {
-            drawRect(colors.color)
+            drawRect(palette.color)
             if (capture.activeOpticalConsumers > 0) {
                 capture.recording = true
                 try { drawContent() } finally { capture.recording = false }
@@ -133,7 +157,7 @@ internal fun ManagerStyleCard(
         Box(feedbackModifier.graphicsLayer().clip(shape)) {
             // Background is ordinary paint; only the content Column below owns
             // the backdrop coordinates and glass-free source display list.
-            Box(Modifier.matchParentSize().background(colors.color))
+            Box(Modifier.matchParentSize().background(palette.color))
             CompositionLocalProvider(LocalIosCardBackdrop provides cardBackdrop, LocalIosCaptureState provides capture) {
                 Column(Modifier.layerBackdrop(cardBackdrop), content = cardContent)
             }
@@ -150,6 +174,10 @@ internal fun ManagerStyleSwitchPreference(
     enabled: Boolean = true,
     startAction: (@Composable () -> Unit)? = null,
 ) {
+    if (LocalDemoScene.current != null) {
+        DemoSwitchRow(title, summary, checked, enabled, onCheckedChange, startAction)
+        return
+    }
     ExcludeControlCardTilt()
     val view = LocalView.current
     val onChange: (Boolean) -> Unit = { next ->
@@ -196,8 +224,8 @@ internal fun ManagerSliderGroup(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-internal fun ManagerSliderFrame(content: @Composable ColumnScope.() -> Unit) {
-    if (LocalIosStyle.current) ManagerStyleCard(Modifier.fillMaxWidth(), allowTilt = false) { ExcludeControlCardTilt(); content() }
+internal fun ManagerSliderFrame(inCard: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    if (LocalIosStyle.current && !inCard) ManagerStyleCard(Modifier.fillMaxWidth(), allowTilt = false) { ExcludeControlCardTilt(); content() }
     else Column(content = content)
 }
 
@@ -223,18 +251,26 @@ internal fun ManagerStyleSlider(
     valueRange: ClosedFloatingPointRange<Float>,
     showKeyPoints: Boolean = false,
     detents: List<SliderDetent> = emptyList(),
+    trackAccent: Color? = null,
 ) {
     ExcludeControlCardTilt()
-    if (!LocalIosStyle.current) {
+    if (LocalDemoScene.current != null) {
+        DemoSlider(value, onValueChange, onValueChangeFinished, valueRange, detents, trackAccent)
+    } else if (!LocalIosStyle.current) {
         top.yukonga.miuix.kmp.basic.Slider(
             value = value, onValueChange = onValueChange, onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange, showKeyPoints = showKeyPoints,
+            colors = if (trackAccent != null)
+                top.yukonga.miuix.kmp.basic.SliderDefaults.sliderColors(foregroundColor = trackAccent)
+            else top.yukonga.miuix.kmp.basic.SliderDefaults.sliderColors(),
             modifier = Modifier.managerSliderGesture().sliderDetentTicks(detents, valueRange, value, 10f),
         )
     } else {
-        LiquidSlider(value = { value }, onValueChange = onValueChange, valueRange = valueRange,
-            visibilityThreshold = (valueRange.endInclusive - valueRange.start) * 0.001f,
-            modifier = Modifier.managerSliderGesture().sliderDetentTicks(detents, valueRange, value, 20f),
-            onValueChangeFinished = onValueChangeFinished)
+        CompositionLocalProvider(LocalIosAccentColor provides (trackAccent ?: LocalIosAccentColor.current)) {
+            LiquidSlider(value = { value }, onValueChange = onValueChange, valueRange = valueRange,
+                visibilityThreshold = (valueRange.endInclusive - valueRange.start) * 0.001f,
+                modifier = Modifier.managerSliderGesture().sliderDetentTicks(detents, valueRange, value, 20f),
+                onValueChangeFinished = onValueChangeFinished)
+        }
     }
 }

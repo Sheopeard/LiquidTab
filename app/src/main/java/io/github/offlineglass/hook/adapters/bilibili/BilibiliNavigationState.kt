@@ -1,4 +1,4 @@
-package io.github.offlineglass.hook.adapters.bilibili
+﻿package io.github.offlineglass.hook.adapters.bilibili
 
 import android.content.ComponentName
 import android.content.Intent
@@ -255,6 +255,24 @@ internal class BilibiliNavigationState : AppNavigationState {
     // Theme discovery may wait for native selection, but optical references
     // must follow the newly visible page even while its slider is animating.
     override fun deferThemeDetection(now: Long) = now < transitionUntil
+
+    override fun resolveAutoDarkMode(host: View): Boolean? {
+        // Match Bilibili's top-bar session theme directly so light-mode grey/pink
+        // tab labels (#9499A0 / #FB7299, luminance >= 145) never trip dark glass.
+        BilibiliHomeLayoutHooks.isSessionDark(host)?.let { return it }
+        val glass = host as? io.github.offlineglass.hook.GlassHostLayout
+        val source = glass?.adapterNavigationSource ?: activeSource?.get()
+        if (source != null) {
+            val tabBgId = source.resources.getIdentifier("tab_background", "id", source.context.packageName)
+            val bgView = if (tabBgId != 0) source.findViewById<View>(tabBgId) else null
+            val drawable = (bgView as? android.widget.ImageView)?.drawable ?: bgView?.background ?: source.background
+            if (drawable is android.graphics.drawable.ColorDrawable && android.graphics.Color.alpha(drawable.color) >= 200) {
+                return android.graphics.Color.luminance(drawable.color) < 0.4f
+            }
+        }
+        return (host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
 
     // The native row keeps its original listener/hit hierarchy. Recursively
     // marking decorative children clickable makes them swallow their tab's tap

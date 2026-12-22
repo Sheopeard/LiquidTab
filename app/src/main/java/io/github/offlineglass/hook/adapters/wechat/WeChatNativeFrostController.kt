@@ -4,13 +4,26 @@ import android.view.View
 import android.view.ViewGroup
 import io.github.offlineglass.hook.compat.XposedBridge
 import io.github.offlineglass.hook.compat.XposedHelpers
+import java.lang.ref.WeakReference
 
 /** Repairs only LauncherUI page FrostedContentView instances. */
 internal class WeChatNativeFrostController {
     private var loggedRepair = false
-    private var cachedPager = java.lang.ref.WeakReference<ViewGroup>(null)
+    private var cachedPager = WeakReference<ViewGroup>(null)
+    private var cachedTab = WeakReference<ViewGroup>(null)
+    private val pages = arrayOfNulls<WeakReference<View>>(4)
+    private var lastSelection = -1
+    private var lastChildCount = -1
+    private var nextProbe = 0L
+    private var siblingCount = -1
 
-    private fun isItemContainer(view: View): Boolean {
+    private val containerTypes = HashMap<Class<*>, Boolean>()
+
+    private fun isItemContainer(view: View): Boolean = containerTypes.getOrPut(view.javaClass) {
+        isListType(view)
+    }
+
+    private fun isListType(view: View): Boolean {
         if (view is android.widget.AbsListView) return true
         var type: Class<*>? = view.javaClass
         while (type != null) {
@@ -30,11 +43,31 @@ internal class WeChatNativeFrostController {
         if (source.visibility != View.VISIBLE) source.visibility = View.VISIBLE
         if (source.alpha != 0f) source.alpha = 0f
 
-        val pager = findMainViewPager(hostRoot) ?: return
+        var pager = cachedPager.get()
+        val replaced = cachedTab.get() !== source
+        val siblings = (source.parent as? ViewGroup)?.childCount ?: return
+        if (replaced || siblings != siblingCount || pager == null || !pager.isAttachedToWindow || pager.parent !== source.parent) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (!replaced && siblings == siblingCount && now < nextProbe) return
+            siblingCount = siblings
+            cachedTab = WeakReference(source)
+            cachedPager.clear()
+            nextProbe = now + 300L
+            pager = WeChatLauncherPages.pagerFor(source) ?: return
+            cachedPager = WeakReference(pager)
+            lastChildCount = -1
+        }
+        var changed = lastChildCount != pager.childCount || (selected in 0..3 && selected != lastSelection)
+        lastChildCount = pager.childCount
+        if (selected in 0..3) lastSelection = selected
         removeWeChatNativeTabInset(pager, source.height)
         for (index in 0 until pager.childCount) {
             val page = pager.getChildAt(index)
             if (page.javaClass.name != FROSTED_CONTENT_VIEW_CLASS) continue
+            if (index < pages.size && pages[index]?.get() !== page) {
+                pages[index] = WeakReference(page)
+                changed = true
+            }
             WeChatContactsLayoutRepair.repair(page)
             val oldHeight = runCatching {
                 XposedHelpers.callMethod(page, "getBottomBlurAreaHeight") as? Int
@@ -57,24 +90,7 @@ internal class WeChatNativeFrostController {
                 }
             }
         }
-    }
-
-    private fun findMainViewPager(root: View): ViewGroup? {
-        cachedPager.get()?.takeIf { it.isAttachedToWindow && it.rootView === root.rootView }?.let { return it }
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += root to 0
-        var visited = 0
-        while (stack.isNotEmpty() && visited++ < 384) {
-            val (view, depth) = stack.removeLast()
-            if (WeChatLauncherPages.isMainPager(view)) {
-                cachedPager = java.lang.ref.WeakReference(view as ViewGroup)
-                return view
-            }
-            if (!isItemContainer(view) && view is ViewGroup && depth < 18) {
-                for (i in 0 until view.childCount) stack += view.getChildAt(i) to (depth + 1)
-            }
-        }
-        return null
+        if (changed) WeChatUiStartup.onNavigationBound(source, pager)
     }
 
     private fun clearNativeFrost(page: View) {
@@ -84,23 +100,18 @@ internal class WeChatNativeFrostController {
         runCatching { XposedHelpers.callMethod(page, "setTopBlurAreaHeight", 0) }
     }
 
-    private fun removeWeChatNativeTabInset(pager: ViewGroup, nativeTabHeight: Int) {
+    private fun removeWeChatNativeTabInset(candidate: View, nativeTabHeight: Int, depth: Int = 0) {
         if (nativeTabHeight <= 0) return
-        val stack = ArrayDeque<Pair<View, Int>>()
-        stack += pager to 0
-        while (stack.isNotEmpty()) {
-            val (candidate, depth) = stack.removeLast()
-            if (candidate.javaClass.name == BOUNCE_VIEW_CLASS) {
-                val margins = candidate.layoutParams as? ViewGroup.MarginLayoutParams
-                if (margins != null && margins.bottomMargin in 1..(nativeTabHeight + 8)) {
-                    margins.bottomMargin = 0
-                    candidate.layoutParams = margins
-                    candidate.requestLayout()
-                }
+        if (candidate.javaClass.name == BOUNCE_VIEW_CLASS) {
+            val margins = candidate.layoutParams as? ViewGroup.MarginLayoutParams
+            if (margins != null && margins.bottomMargin in 1..(nativeTabHeight + 8)) {
+                margins.bottomMargin = 0
+                candidate.layoutParams = margins
             }
-            if (!isItemContainer(candidate) && candidate is ViewGroup && depth < 6) {
-                for (i in 0 until candidate.childCount) stack += candidate.getChildAt(i) to (depth + 1)
-            }
+        }
+        if (candidate !is ViewGroup || depth >= 6 || isItemContainer(candidate)) return
+        for (index in candidate.childCount - 1 downTo 0) {
+            removeWeChatNativeTabInset(candidate.getChildAt(index), nativeTabHeight, depth + 1)
         }
     }
 }

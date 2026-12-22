@@ -2,12 +2,16 @@ package io.github.offlineglass.targets
 
 /** Stable display order; each app owns its own TargetSpec.kt. */
 internal object TargetSpecRegistry {
-    val all: List<TargetSpec> = listOf(
+    val all: List<TargetSpec> = listOfNotNull(
+        if (io.github.offlineglass.BuildConfig.INCLUDE_SYSTEM_UI) io.github.offlineglass.hook.adapters.systemui.targetSpec else null,
         io.github.offlineglass.hook.adapters.bilibili.targetSpec,
         io.github.offlineglass.hook.adapters.bilibili_in.targetSpec,
         io.github.offlineglass.hook.adapters.meituan.targetSpec,
         io.github.offlineglass.hook.adapters.meituan_main.targetSpec,
         io.github.offlineglass.hook.adapters.mihome.targetSpec,
+        io.github.offlineglass.hook.adapters.mi_home.targetSpec,
+        io.github.offlineglass.hook.adapters.personalassistant.targetSpec,
+        io.github.offlineglass.hook.adapters.securitycenter.targetSpec,
         io.github.offlineglass.hook.adapters.mi_health.targetSpec,
         io.github.offlineglass.hook.adapters.mi_market.targetSpec,
         io.github.offlineglass.hook.adapters.mi_community.targetSpec,
@@ -38,6 +42,8 @@ internal object TargetSpecRegistry {
         io.github.offlineglass.hook.adapters.mi_theme.targetSpec,
         io.github.offlineglass.hook.adapters.mi_notes.targetSpec,
         io.github.offlineglass.hook.adapters.wechat.targetSpec,
+        io.github.offlineglass.hook.adapters.weread.targetSpec,
+        io.github.offlineglass.hook.adapters.fanqie.targetSpec,
         io.github.offlineglass.hook.adapters.system_picker.targetSpec,
         io.github.offlineglass.hook.adapters.xjtu.targetSpec,
         io.github.offlineglass.hook.adapters.zhihu.targetSpec,
@@ -45,13 +51,14 @@ internal object TargetSpecRegistry {
         io.github.offlineglass.hook.adapters.huawei_health.targetSpec,
         io.github.offlineglass.hook.adapters.x.targetSpec,
         io.github.offlineglass.hook.adapters.instagram.targetSpec,
+        io.github.offlineglass.hook.adapters.facebook.targetSpec,
         io.github.offlineglass.hook.adapters.reddit.targetSpec,
         io.github.offlineglass.hook.adapters.quora.targetSpec,
+        io.github.offlineglass.hook.adapters.telegram.targetSpec,
         io.github.offlineglass.hook.adapters.eudic.targetSpec,
         io.github.offlineglass.hook.adapters.share.targetSpec,
         io.github.offlineglass.hook.adapters.baidu_map.targetSpec,
         io.github.offlineglass.hook.adapters.netease_mail.targetSpec,
-        io.github.offlineglass.hook.adapters.fanqie.targetSpec,
     )
     val byKey: Map<String, TargetSpec> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         all.associateBy(TargetSpec::key)

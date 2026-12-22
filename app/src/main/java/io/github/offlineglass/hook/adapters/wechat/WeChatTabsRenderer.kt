@@ -42,8 +42,8 @@ internal class WeChatTabsRenderer {
 
     fun draw(canvas: Canvas, source: ViewGroup, density: Float, configIconScale: Float = 1f,
              selectedArtwork: Boolean? = null, dark: Boolean = false, managerEnglishLabels: Boolean = false,
-             maxTotalHeightPx: Float? = null,
-             iconOnly: Boolean = false, hostHeight: Float? = null, hostWidth: Int = source.width) {
+             iconOnly: Boolean = false, hostHeight: Float? = null, hostWidth: Int = source.width,
+             iconPixels: Float? = null, maxTotalHeightPx: Float? = null) {
 
         var remaining = 256
         fun findTabs(root: ViewGroup, depth: Int = 0): List<ViewGroup>? {
@@ -154,6 +154,9 @@ internal class WeChatTabsRenderer {
 
         val firstIcon = tabs.firstOrNull { it.icon != null }?.icon
 
+        val originalSize = firstIcon?.height?.takeIf { it > 0 }?.toFloat() ?: (40f * density)
+        val rawIconScale = iconPixels?.div(originalSize) ?: (1.15f * 1.1f * configIconScale)
+
         val labelH = tabs.firstOrNull { it.label != null }?.label?.let {
 
             val bounds = textBounds
@@ -163,19 +166,14 @@ internal class WeChatTabsRenderer {
 
         } ?: (12f * density)
 
-        val baseIconHeight = firstIcon?.height?.takeIf { it > 0 }?.toFloat() ?: (40f * density)
-        val rawIconScale = 1.15f * 1.1f * configIconScale
-        val iconScale = if (maxTotalHeightPx != null && maxTotalHeightPx > labelH) {
-            val capped = (maxTotalHeightPx - labelH) / baseIconHeight
-            minOf(rawIconScale, capped).coerceAtLeast(rawIconScale * 0.55f)
+        val gap = 0f
+        val maxIconSize = maxTotalHeightPx?.let { (it - gap - labelH).coerceAtLeast(16f * density) }
+        val iconScale = if (maxIconSize != null && originalSize * rawIconScale > maxIconSize) {
+            maxIconSize / originalSize
         } else {
             rawIconScale
         }
-        val iconSize = baseIconHeight * iconScale
-
-        // Position the visible glyphs, not the font's extra ascent/descent
-        // space. Native icon bitmaps already contain transparent edge padding.
-        val gap = 0f
+        val iconSize = originalSize * iconScale
 
         val totalH = iconSize + gap + labelH
 
@@ -235,7 +233,8 @@ internal class WeChatTabsRenderer {
                 // Match the scaled height used by the centred icon/label layout.
                 // Badge coordinates remain independently anchored to the row.
                 canvas.translate(tx, ty)
-                canvas.scale(iconScale, iconScale, iW * 0.5f, iH * 0.5f)
+                val glyphScale = iconPixels?.div(maxOf(iW, iH)) ?: iconScale
+                canvas.scale(glyphScale, glyphScale, iW * 0.5f, iH * 0.5f)
 
                 // Direct View.draw uses the local canvas. The parent normally
                 // applies the View's alpha and visibility when drawing a child.
@@ -286,7 +285,7 @@ internal class WeChatTabsRenderer {
                         tp.alpha = 255
 
                         val nativeText = text.toString()
-                        val s = if (managerEnglishLabels) NavigationLabelLocalization.toEnglish("wechat", nativeText) else nativeText
+                        val s = if (managerEnglishLabels) NavigationLabelLocalization.localize("wechat", nativeText) else nativeText
 
                         val tw = tp.measureText(s)
 
@@ -316,12 +315,12 @@ internal class WeChatTabsRenderer {
 
                         val br = 9f * density
 
-                        val bx = centerX + iW * 0.5f - 4f * density
+                        val bx = centerX + (iconPixels ?: iW) * 0.5f - 4f * density
 
                         // Anchor the badge's top to the row, just below the
                         // selection's 4dp top inset, independently of icon size.
 
-                        val by = br + 6f * density
+                        val by = if (iconPixels != null) maxOf(br, baseY + br * .65f) else br + 6f * density
 
                         canvas.drawCircle(bx, by, br, badgePaint)
 
