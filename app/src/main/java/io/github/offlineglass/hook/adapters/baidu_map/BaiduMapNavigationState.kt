@@ -10,6 +10,10 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RenderEffect
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableWrapper
+import android.graphics.drawable.LayerDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -385,6 +389,7 @@ internal class BaiduMapNavigationState(
         }
         if (updated) {
             host?.invalidate()
+            host?.postInvalidateOnAnimation()
         } else if (missingNav || missingAi) {
             schedule(260L) {
                 prepare(source, schedule)
@@ -538,7 +543,7 @@ internal class BaiduMapNavigationState(
             canvas,
             frame,
             active = frame.hideSelectedForOptics,
-            includeDetached = false,
+            includeDetached = frame.glasmio && !frame.hideSelectedForOptics && frame.barLayout != null,
             highlightSelected = frame.hideSelectedForOptics,
         )
     }
@@ -730,11 +735,17 @@ internal class BaiduMapNavigationState(
     private fun findAiContainer(ufoRoot: ViewGroup): ViewGroup? {
         val directId = ufoRoot.resources.getIdentifier("home_ai_container", "id", ufoRoot.context.packageName)
         if (directId != 0) (ufoRoot.findViewById<View>(directId) as? ViewGroup)?.let { return it }
-        for (i in 0 until ufoRoot.childCount) {
-            val child = ufoRoot.getChildAt(i) as? ViewGroup ?: continue
-            if (AdapterNavigationSearch.resourceEntryName(child) == "home_ai_container") return child
+        val queue = ArrayDeque<Pair<ViewGroup, Int>>()
+        queue.addLast(ufoRoot to 0)
+        while (queue.isNotEmpty()) {
+            val (group, depth) = queue.removeFirst()
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i) as? ViewGroup ?: continue
+                if (AdapterNavigationSearch.resourceEntryName(child) == "home_ai_container") return child
+                if (depth < 5) queue.addLast(child to (depth + 1))
+            }
         }
-        return null
+        return BaiduMapAdapter.findNewBtns(ufoRoot)?.getChildAt(BaiduMapAdapter.AI_INDEX) as? ViewGroup
     }
 
     private fun findAiTouchTarget(ufoRoot: ViewGroup): View? {
@@ -756,7 +767,7 @@ internal class BaiduMapNavigationState(
         val drawable = iconView.drawable ?: iconView.background
         val w = iconView.width.takeIf { it > 0 } ?: drawable?.intrinsicWidth?.takeIf { it > 0 } ?: return null
         val h = iconView.height.takeIf { it > 0 } ?: drawable?.intrinsicHeight?.takeIf { it > 0 } ?: return null
-        return runCatching {
+        runCatching {
             val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(raw)
             val savedAlpha = iconView.alpha
@@ -769,28 +780,129 @@ internal class BaiduMapNavigationState(
                 iconView.alpha = savedAlpha
                 iconView.visibility = savedVis
             }
-            trimTransparent(raw) ?: drawable?.let { d ->
-                val raw2 = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                val savedBounds = Rect(d.bounds)
-                val savedDAlpha = d.alpha
-                try {
-                    d.alpha = 255
-                    d.setVisible(true, false)
-                    d.setBounds(0, 0, w, h)
-                    d.draw(Canvas(raw2))
-                } finally {
-                    d.bounds = savedBounds
-                    d.alpha = savedDAlpha
-                }
-                trimTransparent(raw2)
+            trimTransparent(raw)
+        }.getOrNull()?.let { return it }
+        if (drawable == null) return null
+        extractSoftwareBitmap(drawable)?.let { return it }
+        return runCatching {
+            val raw2 = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val savedBounds = Rect(drawable.bounds)
+            val savedDAlpha = drawable.alpha
+            try {
+                drawable.alpha = 255
+                drawable.setVisible(true, false)
+                drawable.setBounds(0, 0, w, h)
+                drawable.draw(Canvas(raw2))
+            } finally {
+                drawable.bounds = savedBounds
+                drawable.alpha = savedDAlpha
             }
+            trimTransparent(raw2)
         }.getOrNull()
     }
 
+    private fun extractSoftwareBitmap(drawable: Drawable, depth: Int = 0): Bitmap? {
+        if (depth > 4) return null
+        when (drawable) {
+            is BitmapDrawable -> {
+                val src = drawable.bitmap?.takeUnless(Bitmap::isRecycled) ?: return null
+                val copy = runCatching {
+                    if (src.config == Bitmap.Config.HARDWARE) {
+                        src.copy(Bitmap.Config.ARGB_8888, false)
+                    } else {
+                        src.copy(Bitmap.Config.ARGB_8888, true)
+                    }
+                }.getOrNull() ?: return null
+                return trimTransparent(copy)
+            }
+            is DrawableWrapper -> drawable.drawable?.let { return extractSoftwareBitmap(it, depth + 1) }
+            is LayerDrawable -> {
+                for (i in drawable.numberOfLayers - 1 downTo 0) {
+                    val layer = drawable.getDrawable(i) ?: continue
+                    extractSoftwareBitmap(layer, depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
     private fun captureAiOrb(ufoRoot: ViewGroup): Bitmap? {
-        val container = findAiContainer(ufoRoot) ?: return null
-        val drawee = findDraweeView(container) ?: return null
-        return captureImageView(drawee)
+        val containers = ArrayList<ViewGroup>(2)
+        findAiContainer(ufoRoot)?.let(containers::add)
+        (BaiduMapAdapter.findNewBtns(ufoRoot)?.getChildAt(BaiduMapAdapter.AI_INDEX) as? ViewGroup)
+            ?.takeIf { candidate -> containers.none { it === candidate } }
+            ?.let(containers::add)
+        for (container in containers) {
+            val preferred = ArrayList<ImageView>()
+            val fallback = ArrayList<ImageView>()
+            val queue = ArrayDeque<Pair<ViewGroup, Int>>()
+            queue.addLast(container to 0)
+            while (queue.isNotEmpty()) {
+                val (group, depth) = queue.removeFirst()
+                for (i in 0 until group.childCount) {
+                    val child = group.getChildAt(i)
+                    if (child is ImageView) {
+                        val cls = child.javaClass.name
+                        if (cls.contains("Drawee") || cls.contains("Lottie")) {
+                            preferred += child
+                        } else if (child.visibility == View.VISIBLE || child.drawable != null) {
+                            fallback += child
+                        }
+                    }
+                    if (child is ViewGroup && depth < 6) {
+                        queue.addLast(child to (depth + 1))
+                    }
+                }
+            }
+            for (iv in preferred) {
+                captureImageView(iv)?.let { return it }
+            }
+            fallback.sortWith(
+                compareByDescending<ImageView> { it.drawable != null }
+                    .thenByDescending { it.width * it.height }
+            )
+            for (iv in fallback) {
+                captureImageView(iv)?.let { return it }
+            }
+            captureContainerWithoutText(container)?.let { return it }
+        }
+        return null
+    }
+
+    private fun captureContainerWithoutText(container: ViewGroup): Bitmap? {
+        val w = container.width
+        val h = container.height
+        if (w <= 0 || h <= 0) return null
+        val textViews = ArrayList<Pair<View, Int>>()
+        val queue = ArrayDeque<Pair<ViewGroup, Int>>()
+        queue.addLast(container to 0)
+        while (queue.isNotEmpty()) {
+            val (group, depth) = queue.removeFirst()
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i)
+                if (child is TextView) {
+                    if (child.visibility == View.VISIBLE) textViews += child to child.visibility
+                } else if (child is ViewGroup && depth < 6) {
+                    queue.addLast(child to (depth + 1))
+                }
+            }
+        }
+        return runCatching {
+            val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val savedAlpha = container.alpha
+            val savedVis = container.visibility
+            try {
+                textViews.forEach { (v, _) -> v.visibility = View.INVISIBLE }
+                container.alpha = 1f
+                container.visibility = View.VISIBLE
+                container.draw(Canvas(raw))
+            } finally {
+                textViews.forEach { (v, vis) -> v.visibility = vis }
+                container.alpha = savedAlpha
+                container.visibility = savedVis
+            }
+            trimTransparent(raw)
+        }.getOrNull()
     }
 
     private fun trimTransparent(bitmap: Bitmap): Bitmap? {

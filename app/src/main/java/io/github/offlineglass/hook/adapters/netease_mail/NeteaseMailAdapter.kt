@@ -15,6 +15,7 @@ import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.OpticalCaptureGeometry
 import io.github.offlineglass.hook.adapters.TargetAdapter
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport
 import io.github.offlineglass.targets.TargetSpec
 
 /** NetEase Mail Master bottom bar adaptation with edge-to-edge layout and hybrid WebView backdrop. */
@@ -82,19 +83,26 @@ internal object NeteaseMailAdapter : TargetAdapter {
         )
     }
 
+    internal fun visibleTabs(navigation: ViewGroup?): List<ViewGroup> {
+        val visible = AdaptiveTabSupport.visibleHorizontalTabs(navigation) ?: return emptyList()
+        val typed = visible.filter { it.javaClass.simpleName.endsWith("TabItemView") }
+        return if (typed.isNotEmpty()) typed else visible.filter { it.isClickable }
+    }
+
     override fun acceptsNavigationSource(navigation: ViewGroup): Boolean =
         AdapterNavigationSearch.resourceEntryName(navigation) == "tab_layout" &&
-            navigation.childCount == 5 &&
-            (0 until navigation.childCount).all {
-                navigation.getChildAt(it).javaClass.simpleName.endsWith("TabItemView")
-            }
+            visibleTabs(navigation).size in targetSpec.preferredSlots
+
+    override fun estimateSlotCount(group: ViewGroup, spec: TargetSpec): Int? =
+        visibleTabs(group).size.takeIf { it in spec.preferredSlots }
 
     override fun findNavigation(root: View, spec: TargetSpec): NavigationCandidate? {
         val tabLayout = AdapterNavigationSearch.findFirst(root) { view ->
             acceptsNavigationSource(view) && view.isAttachedToWindow && view.isShown &&
                 view.width > 0 && view.height > 0
         } ?: return null
-        return NavigationCandidate(tabLayout, 5, 1_000)
+        val count = visibleTabs(tabLayout).size
+        return NavigationCandidate(tabLayout, count, 1_000)
     }
 
     override fun suppressNativeBottomChrome(navigation: ViewGroup) {
@@ -111,13 +119,11 @@ internal object NeteaseMailAdapter : TargetAdapter {
 
     internal fun expandTabContentFullBleed(navigation: ViewGroup) {
         val container = navigation.parent as? ViewGroup ?: return
-        val pkg = navigation.context.packageName
-        val res = navigation.resources
-        val fragmentId = res.getIdentifier("tab_fragment_container", "id", pkg)
-        val fragmentContainer = (if (fragmentId != 0) container.findViewById<View>(fragmentId) else null)
-            ?: (0 until container.childCount).map { container.getChildAt(it) }.firstOrNull {
-                AdapterNavigationSearch.resourceEntryName(it) == "tab_fragment_container"
-            } ?: return
+        val fragmentContainer = AdaptiveTabSupport.findBestContentSibling(
+            container,
+            navigation,
+            preferredIdName = "tab_fragment_container",
+        ) ?: return
         val lp = fragmentContainer.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val lpClass = lp.javaClass
         val topField = runCatching { lpClass.getField("bottomToTop") }.getOrNull()

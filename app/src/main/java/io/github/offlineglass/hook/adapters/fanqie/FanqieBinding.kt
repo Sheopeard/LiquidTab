@@ -3,17 +3,22 @@ package io.github.offlineglass.hook.adapters.fanqie
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport
 
 internal class FanqieBinding private constructor(
     val frame: ViewGroup, val inner: ViewGroup, val row: ViewGroup, val pages: ViewGroup,
     val tabs: List<Tab>,
 ) {
-    class Tab(val cell: ViewGroup, val title: TextView, val badge: TextView?, val dot: View?) {
+    class Tab(val cell: ViewGroup, val title: TextView) {
         private val owner = title.parent as ViewGroup
-        private val count = owner.childCount
-        private val wrapperCount = cell.childCount
-        fun valid() = title.parent === owner && (owner === cell || owner.parent === cell) &&
-            count == owner.childCount && wrapperCount == cell.childCount &&
+        // Resolve dynamically so ViewStub-inflated badges/dots never invalidate
+        // the binding and trigger release()/viewport.restore().
+        val badge: TextView?
+            get() = AdaptiveTabSupport.resolveDynamicBadge(owner, title)
+        val dot: View?
+            get() = AdaptiveTabSupport.resolveDynamicDot(owner)
+        fun valid() = title.isAttachedToWindow && title.parent === owner &&
+            (owner === cell || owner.parent === cell) &&
             title.visibility == View.VISIBLE && cell.visibility == View.VISIBLE &&
             cell.isClickable && cell.hasOnClickListeners() && title.text.isNotBlank()
     }
@@ -22,8 +27,9 @@ internal class FanqieBinding private constructor(
     private val root = shell.parent as ViewGroup
     private val holder = row.parent as ViewGroup
     fun valid() = frame.isAttachedToWindow && frame.parent === shell && shell.parent === root &&
-        pages.parent === root && inner.parent === frame && holder.parent === inner && row.parent === holder &&
-        visibleChildCount(row) == tabs.size && tabs.all {
+        pages.parent === root && inner.parent === frame &&
+        generateSequence(row.parent) { it.parent }.take(4).any { it === inner } &&
+        AdaptiveTabSupport.visibleChildCount(row) == tabs.size && tabs.all {
             it.cell.parent === row && it.valid()
         }
 
@@ -34,6 +40,7 @@ internal class FanqieBinding private constructor(
     companion object {
         private const val FRAME = "com.dragon.read.widget.BottomTabFrameLayout"
         private const val ROW = "com.dragon.read.widget.BottomTabBarLayout"
+        private const val INNER = "com.dragon.read.widget.BottomTabScaleLayout"
         private const val TITLE = "com.dragon.read.base.basescale.ScaleTextView"
 
         fun discover(root: View): FanqieBinding? {
@@ -82,40 +89,41 @@ internal class FanqieBinding private constructor(
             val pages = root.getChildAt(0) as? ViewGroup ?: return null
             if (pages === shell || pages.width != root.width || pages.height != root.height ||
                 pages.childCount == 0) return null
-            val inner = frame.groups().singleOrNull {
-                it.javaClass.name == "com.dragon.read.widget.BottomTabScaleLayout"
-            } ?: return null
-            val row = inner.groups().flatMap { it.groups() }.singleOrNull {
-                it.javaClass.name == ROW
-            } ?: return null
+            val inner = frame.groups().singleOrNull { it.javaClass.name == INNER }
+                ?: frame.groups().singleOrNull {
+                    it.visibility == View.VISIBLE && it.width == frame.width &&
+                        it.height == frame.height && findRow(it, 3) != null
+                } ?: return null
+            val row = findRow(inner, 3) ?: return null
             // BottomTabBarLayout adds each native button's getView() in visual order.
             // Filter out hidden/zero-size tabs (e.g. removed by adblock/Surification).
-            val tabs = ArrayList<Tab>()
-            for (i in 0 until row.childCount) {
-                val cell = row.getChildAt(i) as? ViewGroup ?: continue
-                if (cell.visibility != View.VISIBLE || cell.width <= 0 || cell.height <= 0) continue
-                if (cell.left < (tabs.lastOrNull()?.cell?.right ?: 0)) return null
-                val title = (sequenceOf(cell) + cell.groups().filter { it.visibility == View.VISIBLE })
+            val visibleCells = AdaptiveTabSupport.visibleHorizontalTabs(row, overlapTolerancePx = 0)
+                ?: return null
+            val tabs = ArrayList<Tab>(visibleCells.size)
+            for (cell in visibleCells) {
+                val cellTextViews = (sequenceOf(cell) + cell.groups().filter { it.visibility == View.VISIBLE })
                     .flatMap { it.children() }.filterIsInstance<TextView>()
-                    .singleOrNull { it.javaClass.name == TITLE } ?: return null
-                val siblings = (title.parent as ViewGroup).children().filter { !it.isClickable }
-                val badge = siblings.filterIsInstance<TextView>().singleOrNull { it !== title }
-                val dot = siblings.singleOrNull { it.javaClass == View::class.java }
-                tabs.add(Tab(cell, title, badge, dot))
+                val title = cellTextViews.singleOrNull { it.javaClass.name == TITLE }
+                    ?: cellTextViews.singleOrNull { it.visibility == View.VISIBLE && it.text.isNotBlank() }
+                    ?: return null
+                tabs.add(Tab(cell, title))
             }
             if (tabs.size !in targetSpec.preferredSlots) return null
             return FanqieBinding(frame, inner, row, pages, tabs).takeIf { it.valid() }
         }
 
-        private fun visibleChildCount(row: ViewGroup): Int {
-            var count = 0
-            for (i in 0 until row.childCount) {
-                val child = row.getChildAt(i)
-                if (child is ViewGroup && child.visibility == View.VISIBLE && child.width > 0 && child.height > 0) {
-                    count++
+        private fun findRow(root: ViewGroup, maxDepth: Int): ViewGroup? {
+            if (maxDepth <= 0) return null
+            var found: ViewGroup? = null
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i) as? ViewGroup ?: continue
+                val match = if (child.javaClass.name == ROW) child else findRow(child, maxDepth - 1)
+                if (match != null) {
+                    if (found != null) return null
+                    found = match
                 }
             }
-            return count
+            return found
         }
 
         private fun ViewGroup.children() = (0 until childCount).asSequence().map(::getChildAt)

@@ -8941,6 +8941,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
         if (item.performClick()) {
 
+            if (targetAdapter?.usesCommittedSelection == true && index !in nonSelectableIndices) {
+                selectedIndex = index.coerceIn(0, slotCount - 1)
+                selectionInitialized = true
+            }
             markFirstVisitDispatched(index)
             afterNativeNavigationClick()
 
@@ -8958,6 +8962,10 @@ internal fun syncOpticalVisibilityCompanions() {
 
             if (view !== item && view.isShown && view.isClickable && view.performClick()) {
 
+                if (targetAdapter?.usesCommittedSelection == true && index !in nonSelectableIndices) {
+                    selectedIndex = index.coerceIn(0, slotCount - 1)
+                    selectionInitialized = true
+                }
                 markFirstVisitDispatched(index)
                 afterNativeNavigationClick()
 

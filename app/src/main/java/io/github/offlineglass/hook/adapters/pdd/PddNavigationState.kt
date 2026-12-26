@@ -30,6 +30,7 @@ internal class PddNavigationState : AppNavigationState {
     private val staticItems = arrayOfNulls<Bitmap>(5)
     private val badgeItems = arrayOfNulls<Bitmap>(5)
     private val iconBounds = arrayOfNulls<Rect>(5)
+    private val itemHasChromatic = BooleanArray(5)
     private var artworkPixels = IntArray(0)
     private var activeHost: GlassHostLayout? = null
     private var selectedIndex = 0
@@ -440,24 +441,38 @@ internal class PddNavigationState : AppNavigationState {
 
     override fun captureNavigation(source: ViewGroup, target: Bitmap): Boolean {
         val container = findSlotContainer(source) ?: return false
+        val density = source.resources.displayMetrics.density
         for (index in 0 until 5) {
             val child = container.getChildAt(index)
             if (child.visibility != View.VISIBLE || child.width <= 0 || child.height <= 0) continue
-            val raw = Bitmap.createBitmap(child.width, child.height, Bitmap.Config.ARGB_8888)
-            Canvas(raw).apply {
-                drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
-                child.draw(this)
+            val separated = if (index == CHAT_INDEX && child is ViewGroup) {
+                captureWithViewBadges(child, density)
+            } else null
+            val item: Bitmap
+            val badge: Bitmap?
+            if (separated != null) {
+                item = separated.first
+                badge = separated.second
+            } else {
+                val raw = Bitmap.createBitmap(child.width, child.height, Bitmap.Config.ARGB_8888)
+                Canvas(raw).apply {
+                    drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
+                    child.draw(this)
+                }
+                val bounds = opaqueBounds(raw) ?: run { raw.recycle(); continue }
+                val cropped = Bitmap.createBitmap(raw, bounds.left, bounds.top, bounds.width(), bounds.height())
+                raw.recycle()
+                val extracted = if (index == CHAT_INDEX) extractBadge(cropped) else null
+                item = if (extracted != null) removeBadge(cropped, extracted).also { cropped.recycle() } else cropped
+                badge = extracted
             }
-            val bounds = opaqueBounds(raw) ?: run { raw.recycle(); continue }
-            val cropped = Bitmap.createBitmap(raw, bounds.left, bounds.top, bounds.width(), bounds.height())
-            val badge = if (index == CHAT_INDEX) extractBadge(cropped) else null
-            val item = if (badge != null) removeBadge(cropped, badge).also { cropped.recycle() } else cropped
+            val iconBand = findIconBand(item, density)
             staticItems[index]?.takeUnless(Bitmap::isRecycled)?.recycle()
             badgeItems[index]?.takeUnless(Bitmap::isRecycled)?.recycle()
             staticItems[index] = item
             badgeItems[index] = badge
-            iconBounds[index] = findIconBand(item, source.resources.displayMetrics.density)
-            raw.recycle()
+            iconBounds[index] = iconBand
+            itemHasChromatic[index] = hasChromaticPixels(item, iconBand)
         }
         Canvas(target).drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
         return true
@@ -480,8 +495,11 @@ internal class PddNavigationState : AppNavigationState {
             val centerY = frame.height / 2f + (icon?.let { bitmap.height / 2f - it.exactCenterY() } ?: 0f) * scale
             val destination = RectF(centerX - drawWidth / 2f, centerY - drawHeight / 2f,
                 centerX + drawWidth / 2f, centerY + drawHeight / 2f)
-            itemPaint.colorFilter = if (index == frame.selectedIndex) null
-                else BlendModeColorFilter(color, BlendMode.SRC_IN)
+            itemPaint.colorFilter = when {
+                index != frame.selectedIndex -> BlendModeColorFilter(color, BlendMode.SRC_IN)
+                itemHasChromatic[index] -> null
+                else -> BlendModeColorFilter(frame.accentColor, BlendMode.SRC_IN)
+            }
             itemPaint.alpha = if (index == frame.selectedIndex) 255 else 248
             if (icon == null) {
                 canvas.drawBitmap(bitmap, null, destination, itemPaint)
@@ -509,6 +527,7 @@ internal class PddNavigationState : AppNavigationState {
         staticItems.forEachIndexed { index, bitmap -> bitmap?.takeUnless(Bitmap::isRecycled)?.recycle(); staticItems[index] = null }
         badgeItems.forEachIndexed { index, bitmap -> bitmap?.takeUnless(Bitmap::isRecycled)?.recycle(); badgeItems[index] = null }
         iconBounds.fill(null)
+        itemHasChromatic.fill(false)
         artworkPixels = IntArray(0)
         promotionBackdrop.release()
         activeHost = null
@@ -557,6 +576,147 @@ internal class PddNavigationState : AppNavigationState {
         return if (right >= left && bottom >= top) Rect(left, top, right + 1, bottom + 1) else null
     }
 
+    private fun captureWithViewBadges(slot: ViewGroup, density: Float): Pair<Bitmap, Bitmap?>? {
+        val badgeViews = findBadgeViews(slot, density)
+        if (badgeViews.isEmpty()) return null
+        val savedVis = badgeViews.map { it to it.visibility }
+        val rawIcon = Bitmap.createBitmap(slot.width, slot.height, Bitmap.Config.ARGB_8888)
+        val rawBadge = Bitmap.createBitmap(slot.width, slot.height, Bitmap.Config.ARGB_8888)
+        try {
+            savedVis.forEach { (view, _) -> view.visibility = View.INVISIBLE }
+            Canvas(rawIcon).apply {
+                drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
+                slot.draw(this)
+            }
+        } finally {
+            savedVis.forEach { (view, vis) -> view.visibility = vis }
+        }
+        val iconRect = opaqueBounds(rawIcon)
+        if (iconRect == null) {
+            rawIcon.recycle()
+            rawBadge.recycle()
+            return null
+        }
+        val badgeCanvas = Canvas(rawBadge).apply {
+            drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
+        }
+        for (view in badgeViews) {
+            val offset = offsetRelativeTo(view, slot) ?: continue
+            val save = badgeCanvas.save()
+            badgeCanvas.translate(offset[0], offset[1])
+            view.draw(badgeCanvas)
+            badgeCanvas.restoreToCount(save)
+        }
+        val badgeRect = opaqueBounds(rawBadge)
+        val union = Rect(iconRect)
+        if (badgeRect != null) union.union(badgeRect)
+        val item = Bitmap.createBitmap(rawIcon, union.left, union.top, union.width(), union.height())
+        val badge = badgeRect?.let {
+            Bitmap.createBitmap(rawBadge, union.left, union.top, union.width(), union.height())
+        }
+        rawIcon.recycle()
+        rawBadge.recycle()
+        return item to badge
+    }
+
+    private fun findBadgeViews(slot: ViewGroup, density: Float): List<View> {
+        val results = ArrayList<View>()
+        val maxW = slot.width * 0.65f
+        val maxH = slot.height * 0.55f
+        val dotMaxPx = (18f * density).roundToInt().coerceAtLeast(1)
+        val stack = ArrayDeque<Pair<View, Int>>()
+        for (i in slot.childCount - 1 downTo 0) stack.addLast(slot.getChildAt(i) to 1)
+        while (stack.isNotEmpty()) {
+            val (view, depth) = stack.removeLast()
+            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) continue
+            val offset = offsetRelativeTo(view, slot)
+            val fitsBadgeSize = view.width <= maxW && view.height <= maxH
+            val isBadge = if (offset != null && fitsBadgeSize) {
+                val relLeft = offset[0]
+                val relTop = offset[1]
+                val relRight = relLeft + view.width
+                val relBottom = relTop + view.height
+                val relCenterX = (relLeft + relRight) * 0.5f
+                val relCenterY = (relTop + relBottom) * 0.5f
+                val inUpperRight = relCenterX >= slot.width * 0.45f && relCenterY <= slot.height * 0.52f
+                if (inUpperRight) {
+                    val idName = if (view.id != View.NO_ID) {
+                        runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("").lowercase()
+                    } else ""
+                    val text = (view as? TextView)?.text?.toString()?.trim().orEmpty()
+                    val isChatCaption = text == "聊天"
+                    val shortUnreadText = view is TextView && text.isNotEmpty() && !isChatCaption &&
+                        relBottom <= slot.height * 0.62f && (
+                        text == "..." ||
+                            text.matches(Regex("^\\d+\\+?$")) ||
+                            text.length <= 4
+                        )
+                    val idMatches = !isChatCaption && (
+                        idName.contains("badge") ||
+                            idName.contains("unread") ||
+                            idName.contains("red_dot") ||
+                            idName.contains("reddot") ||
+                            idName.contains("red_point") ||
+                            idName.contains("msg_count") ||
+                            idName.contains("num") ||
+                            idName.contains("dot")
+                        )
+                    val smallDot = view !is TextView && view !is ViewGroup &&
+                        view.width <= dotMaxPx && view.height <= dotMaxPx &&
+                        relLeft >= slot.width * 0.48f && relBottom <= slot.height * 0.48f
+                    shortUnreadText || idMatches || smallDot
+                } else false
+            } else false
+            if (isBadge) {
+                results += view
+                continue
+            }
+            if (view is ViewGroup && depth < 5) {
+                for (i in view.childCount - 1 downTo 0) stack.addLast(view.getChildAt(i) to (depth + 1))
+            }
+        }
+        return results
+    }
+
+    private fun offsetRelativeTo(view: View, ancestor: ViewGroup): FloatArray? {
+        var dx = 0f
+        var dy = 0f
+        var cur: View? = view
+        while (cur != null && cur !== ancestor) {
+            dx += cur.left + cur.translationX
+            dy += cur.top + cur.translationY
+            val parent = cur.parent as? View ?: return null
+            dx -= parent.scrollX
+            dy -= parent.scrollY
+            cur = parent
+        }
+        return if (cur === ancestor) floatArrayOf(dx, dy) else null
+    }
+
+    private fun hasChromaticPixels(bitmap: Bitmap, region: Rect?): Boolean {
+        val left = region?.left?.coerceIn(0, bitmap.width) ?: 0
+        val top = region?.top?.coerceIn(0, bitmap.height) ?: 0
+        val right = region?.right?.coerceIn(left, bitmap.width) ?: bitmap.width
+        val bottom = region?.bottom?.coerceIn(top, bitmap.height) ?: bitmap.height
+        val w = right - left
+        val h = bottom - top
+        if (w <= 0 || h <= 0) return false
+        val size = w * h
+        if (artworkPixels.size < size) artworkPixels = IntArray(size)
+        bitmap.getPixels(artworkPixels, 0, w, left, top, w, h)
+        var chromaticCount = 0
+        for (i in 0 until size) {
+            val c = artworkPixels[i]
+            if (Color.alpha(c) < 80) continue
+            val r = Color.red(c)
+            val g = Color.green(c)
+            val b = Color.blue(c)
+            val spread = max(r, max(g, b)) - min(r, min(g, b))
+            if (spread >= 40 && ++chromaticCount >= 12) return true
+        }
+        return false
+    }
+
     private fun extractBadge(item: Bitmap): Bitmap? {
         val scanBottom = (item.height * .62f).roundToInt().coerceIn(1, item.height)
         val pixels = IntArray(item.width * scanBottom)
@@ -569,6 +729,10 @@ internal class PddNavigationState : AppNavigationState {
             }
         }
         if (right < left || bottom < top) return null
+        if (left < (item.width * 0.35f).roundToInt() ||
+            (right - left + 1) > (item.width * 0.58f).roundToInt() ||
+            (bottom - top + 1) > (item.height * 0.42f).roundToInt()
+        ) return null
         val rect = Rect((left - 1).coerceAtLeast(0), (top - 1).coerceAtLeast(0),
             (right + 2).coerceAtMost(item.width), (bottom + 2).coerceAtMost(item.height))
         return Bitmap.createBitmap(item.width, item.height, Bitmap.Config.ARGB_8888).also { badge ->

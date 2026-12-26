@@ -193,13 +193,13 @@ internal object QishuiAdapter : TargetAdapter {
             if (hiddenRow !== row) {
                 restoreSource()
                 if (row != null) {
-                    originalAlpha = row.alpha
+                    originalAlpha = io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport.captureSafeAlpha(row)
                     hiddenRow = row
                     redrawHosts[row] = WeakReference(host)
                 }
             }
             if (row != null && row.alpha != 0f) {
-                originalAlpha = row.alpha
+                originalAlpha = io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport.captureSafeAlpha(row)
                 row.alpha = 0f
                 host.invalidate()
             }

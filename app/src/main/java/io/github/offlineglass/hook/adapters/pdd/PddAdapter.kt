@@ -12,6 +12,9 @@ internal object PddAdapter : TargetAdapter {
     override val usesCommittedSelection = true
     override val updatesSceneDuringTapTransition = true
     override val retainsExistingBackdropRenderNode = true
+    override val trackSourceDrawableIdentity = true
+    override val trackSourceImageBackgroundIdentity = true
+    override val selectionSettleMs = 80L
     override fun createNavigationState(context: Context): AppNavigationState = PddNavigationState()
 }
 

@@ -27,6 +27,7 @@ import io.github.offlineglass.hook.adapters.AdapterNavigationFrame
 import io.github.offlineglass.hook.adapters.AdapterNavigationSearch
 import io.github.offlineglass.hook.adapters.AppNavigationState
 import io.github.offlineglass.hook.adapters.WindowGpuBackdropCapture
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveViewportEngine
 import io.github.offlineglass.hook.adapters.localizeNavigationLabel
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
@@ -37,12 +38,13 @@ import kotlin.math.max
 internal class NeteaseMailNavigationState(
     private val host: GlassHostLayout? = null,
 ) : AppNavigationState {
-    private val tabIconViews = arrayOfNulls<WeakReference<ImageView>>(5)
-    private val tabTextViews = arrayOfNulls<WeakReference<TextView>>(5)
-    private val tabIcons = arrayOfNulls<Bitmap>(5)
-    private val tabLabels = arrayOfNulls<String>(5)
-    private val badgeTexts = arrayOfNulls<String>(5)
-    private val badgeDots = BooleanArray(5)
+    private val tabIconViews = arrayOfNulls<WeakReference<ImageView>>(MAX_TABS)
+    private val tabTextViews = arrayOfNulls<WeakReference<TextView>>(MAX_TABS)
+    private val tabIcons = arrayOfNulls<Bitmap>(MAX_TABS)
+    private val tabLabels = arrayOfNulls<String>(MAX_TABS)
+    private val badgeTexts = arrayOfNulls<String>(MAX_TABS)
+    private val badgeDots = BooleanArray(MAX_TABS)
+    private var activeTabCount = 5
 
     private var aiAccentColor: Int = DEFAULT_AI_PURPLE
     private var activeHost: GlassHostLayout? = host
@@ -294,7 +296,7 @@ internal class NeteaseMailNavigationState(
     private fun isLottieAnimating(): Boolean {
         val now = SystemClock.uptimeMillis()
         if (now < lottieAnimatingUntil) return true
-        for (i in 0 until 5) {
+        for (i in 0 until activeTabCount.coerceAtMost(MAX_TABS)) {
             val d = tabIconViews[i]?.get()?.drawable
             if (d is Animatable && d.isRunning) return true
         }
@@ -360,10 +362,13 @@ internal class NeteaseMailNavigationState(
         while (stack.isNotEmpty() && visited++ < 1024) {
             val v = stack.removeLast()
             if (v === glass || !v.isShown) continue
-            val isList = v is ListView || v.javaClass.name.contains("RecyclerView")
+            val isRecycler = v.javaClass.name.contains("RecyclerView")
+            val isList = v is ListView || isRecycler
             if (isList && v is ViewGroup) {
                 val r = Rect()
-                if (v.getGlobalVisibleRect(r) && r.bottom >= hostRect.top && v.paddingBottom < minBottomPad) {
+                if ((!isRecycler || !AdaptiveViewportEngine.hasNestedFeedChild(v, minBottomPad)) &&
+                    v.getGlobalVisibleRect(r) && r.bottom >= hostRect.top && v.paddingBottom < minBottomPad
+                ) {
                     paddedScrollViews.putIfAbsent(v, v.paddingBottom)
                     v.clipToPadding = false
                     v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, minBottomPad)
@@ -415,17 +420,23 @@ internal class NeteaseMailNavigationState(
         }
         refreshLiveBadges(source)
         val now = SystemClock.uptimeMillis()
-        val missingRefs = (0 until 5).any {
+        val visible = NeteaseMailAdapter.visibleTabs(source)
+        val count = (visible.size.takeIf { it > 0 } ?: source.childCount).coerceAtMost(MAX_TABS)
+        if (count != activeTabCount) {
+            activeTabCount = count
+            lastRetryAt = 0L
+        }
+        val missingRefs = (0 until count).any {
             tabIconViews[it]?.get()?.isAttachedToWindow != true || tabLabels[it] == null
         }
-        val missingFallbacks = (0 until 5).any { tabIcons[it] == null }
+        val missingFallbacks = (0 until count).any { tabIcons[it] == null }
         if (!missingRefs && !missingFallbacks) return
         if (now - lastRetryAt < 160L) return
         lastRetryAt = now
 
         var updated = false
-        for (i in 0 until minOf(5, source.childCount)) {
-            val cell = source.getChildAt(i) as? ViewGroup ?: continue
+        for (i in 0 until count) {
+            val cell = visible.getOrNull(i) ?: (source.getChildAt(i) as? ViewGroup) ?: continue
             if (tabTextViews[i]?.get()?.isAttachedToWindow != true) {
                 findTabText(cell, "tab_text")?.let { tv ->
                     tabTextViews[i] = WeakReference(tv)
@@ -449,7 +460,7 @@ internal class NeteaseMailNavigationState(
             }
         }
         if (updated) activeHost?.invalidate()
-        if ((0 until 5).any { tabIconViews[it]?.get() == null || tabIcons[it] == null }) {
+        if ((0 until count).any { tabIconViews[it]?.get() == null || tabIcons[it] == null }) {
             schedule(260L) {
                 prepare(source, schedule)
                 activeHost?.postInvalidateOnAnimation()
@@ -457,13 +468,26 @@ internal class NeteaseMailNavigationState(
         }
     }
 
+    private fun resolveAiAgentIndex(slotCount: Int): Int {
+        for (i in 0 until minOf(slotCount, MAX_TABS)) {
+            val label = tabLabels[i] ?: continue
+            if (label.contains("Agent", ignoreCase = true) || label.contains("AI", ignoreCase = true)) {
+                return i
+            }
+        }
+        return if (slotCount == 5) AI_AGENT_INDEX else -1
+    }
+
     override fun resolveSelectedIndex(source: ViewGroup?, slotCount: Int): Int? {
         val nav = source ?: return null
         val now = SystemClock.uptimeMillis()
         var coloredSelected: Int? = null
         var viewSelected: Int? = null
-        for (i in 0 until minOf(slotCount, nav.childCount)) {
-            val cell = nav.getChildAt(i) as? ViewGroup ?: continue
+        val visible = NeteaseMailAdapter.visibleTabs(nav)
+        val count = minOf(slotCount, visible.size.takeIf { it > 0 } ?: nav.childCount, MAX_TABS)
+        val aiIndex = resolveAiAgentIndex(count)
+        for (i in 0 until count) {
+            val cell = visible.getOrNull(i) ?: (nav.getChildAt(i) as? ViewGroup) ?: continue
             if (cell.isSelected) viewSelected = i
             val tv = tabTextViews[i]?.get()?.takeIf { it.isAttachedToWindow } ?: findTabText(cell, "tab_text")
             if (tv != null) {
@@ -473,7 +497,7 @@ internal class NeteaseMailNavigationState(
                 val minC = minOf(Color.red(c), Color.green(c), Color.blue(c))
                 if (maxC - minC > 40) {
                     coloredSelected = i
-                    if (i == AI_AGENT_INDEX && Color.blue(c) > Color.green(c) + 25) {
+                    if (i == aiIndex && Color.blue(c) > Color.green(c) + 25) {
                         aiAccentColor = c or 0xFF000000.toInt()
                     }
                 }
@@ -498,8 +522,10 @@ internal class NeteaseMailNavigationState(
 
     override fun performTap(host: View, source: ViewGroup?, index: Int, slotCount: Int): Boolean {
         val nav = source ?: return false
-        if (index !in 0 until nav.childCount) return false
-        val cell = nav.getChildAt(index) ?: return false
+        val visible = NeteaseMailAdapter.visibleTabs(nav)
+        val cell = visible.getOrNull(index)
+            ?: (if (index in 0 until nav.childCount) nav.getChildAt(index) else null)
+            ?: return false
         pendingSelection = index
         selectionGuardUntil = SystemClock.uptimeMillis() + 450L
         lottieAnimatingUntil = SystemClock.uptimeMillis() + 900L
@@ -594,11 +620,12 @@ internal class NeteaseMailNavigationState(
         val labelBaseline = groupTop + visualIconH + gap - fm.ascent
         val nativeSelected = lastNativeSelected ?: frame.selectedIndex
 
+        val aiIndex = resolveAiAgentIndex(frame.slotCount)
         frame.enabledIndices.forEachIndexed { visualIndex, index ->
             val centerX = horizontalPadding + (visualIndex + 0.5f) * frame.slotWidth
             val label = tabLabels.getOrNull(index) ?: defaultNames.getOrNull(index) ?: ""
             val selected = active || index == frame.selectedIndex
-            val slotAccent = if (index == AI_AGENT_INDEX) aiAccentColor else frame.accentColor
+            val slotAccent = if (index == aiIndex) aiAccentColor else frame.accentColor
             val color = if (active || (highlightSelected && selected)) slotAccent else unselectedColor
 
             canvas.save()
@@ -697,8 +724,11 @@ internal class NeteaseMailNavigationState(
 
     private fun refreshLiveBadges(nav: ViewGroup) {
         var changed = false
-        for (i in 0 until minOf(5, nav.childCount)) {
-            val cell = nav.getChildAt(i) as? ViewGroup ?: continue
+        val visible = NeteaseMailAdapter.visibleTabs(nav)
+        val count = minOf(MAX_TABS, visible.size.takeIf { it > 0 } ?: nav.childCount)
+        activeTabCount = count
+        for (i in 0 until count) {
+            val cell = visible.getOrNull(i) ?: (nav.getChildAt(i) as? ViewGroup) ?: continue
             val countView = findTabText(cell, "count_view")
             val nextText = if (countView != null && countView.visibility == View.VISIBLE) {
                 countView.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -885,6 +915,7 @@ internal class NeteaseMailNavigationState(
     }
 
     private companion object {
+        const val MAX_TABS = 7
         const val AI_AGENT_INDEX = 2
         const val DEFAULT_AI_PURPLE = 0xFF5D54F7.toInt()
     }

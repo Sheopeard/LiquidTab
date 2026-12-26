@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport
 
 internal fun View.entry(): String? = if (id <= 0) null else try {
     resources.getResourceEntryName(id)
@@ -24,17 +25,20 @@ internal inline fun <reified T : View> ViewGroup.uniqueChild(matches: (T) -> Boo
 
 internal class WeReadTab(
     val role: String, val view: ViewGroup, val icon: ImageView, val title: TextView,
-    val dot: View?, val count: TextView?,
 ) {
     val id = view.id
     val iconId = icon.id
     val tag = view.tag
-    val children = view.childCount
+    val dot: View?
+        get() = view.uniqueChild<View> { it.entry() == "home_tab_${role}_unread_point" }
+            ?: AdaptiveTabSupport.resolveDynamicDot(view)
+    val count: TextView?
+        get() = view.uniqueChild<TextView> { it.entry() == "home_tab_${role}_unread_count" }
+            ?: AdaptiveTabSupport.resolveDynamicBadge(view, title)
     fun valid(row: LinearLayout, index: Int) =
-        row.getChildAt(index) === view && view.id == id && view.tag === tag &&
-            view.childCount == children && icon.parent === view && icon.id == iconId &&
-            title.parent === view && (dot == null || dot.parent === view) &&
-            (count == null || count.parent === view)
+        view.isAttachedToWindow && row.getChildAt(index) === view && view.id == id &&
+            view.tag === tag && icon.parent === view && icon.id == iconId &&
+            title.parent === view
 }
 
 internal class WeReadBinding private constructor(
@@ -115,9 +119,7 @@ internal class WeReadBinding private constructor(
                 val icon = tab.uniqueChild<ImageView> { it.entry() == "home_tab_icon_$role" } ?: return null
                 val countName = "home_tab_${role}_unread_count"
                 val title = tab.uniqueChild<TextView> { it.entry() != countName } ?: return null
-                val dot = tab.uniqueChild<View> { it.entry() == "home_tab_${role}_unread_point" }
-                val count = tab.uniqueChild<TextView> { it.entry() == countName }
-                tabs += WeReadTab(role, tab, icon, title, dot, count)
+                tabs += WeReadTab(role, tab, icon, title)
             }
             if (!roles.containsAll(listOf("discover", "shelf")) ||
                 tabs.count { it.view.visibility == View.VISIBLE } < 2) return null

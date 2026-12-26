@@ -1,8 +1,10 @@
 package io.github.offlineglass.hook.adapters.qishui
 
-import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveViewportEngine
+import kotlin.math.abs
 
 /** The native delegate reserves the bottom row's height on the above-bar page container. */
 internal class QishuiPageViewport {
@@ -27,7 +29,8 @@ internal class QishuiPageViewport {
         val content = viewport ?: return
         val params = content.layoutParams as? FrameLayout.LayoutParams ?: return
         if (params.height != ViewGroup.LayoutParams.MATCH_PARENT || source.height <= 0 ||
-            params.bottomMargin != source.height) return
+            abs(params.bottomMargin - source.height) > AdaptiveViewportEngine.DEFAULT_TOLERANCE_PX
+        ) return
 
         nativeMargin = params.bottomMargin
         ownedParams = params
@@ -35,20 +38,12 @@ internal class QishuiPageViewport {
         content.layoutParams = params
     }
 
-    private fun findViewport(source: ViewGroup, parent: FrameLayout): FrameLayout? {
-        val id = source.resources.getIdentifier(
-            "navigation_container_above_bottom_bar", "id", source.context.packageName,
-        )
-        if (id == 0) return null
-        var found: FrameLayout? = null
-        for (index in 0 until parent.childCount) {
-            val child: View = parent.getChildAt(index)
-            if (child.id != id) continue
-            if (found != null || child !is FrameLayout) return null
-            found = child
-        }
-        return found
-    }
+    private fun findViewport(source: ViewGroup, parent: FrameLayout): FrameLayout? =
+        AdaptiveTabSupport.findBestContentSibling(
+            parent,
+            source,
+            preferredIdName = "navigation_container_above_bottom_bar",
+        ) as? FrameLayout
 
     private fun restore() {
         val params = ownedParams ?: return

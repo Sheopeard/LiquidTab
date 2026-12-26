@@ -74,13 +74,13 @@ private class WeReadState : AppNavigationState {
                 return
             }
             binding = found
-            originalAlpha = source.alpha
+            originalAlpha = io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport.captureSafeAlpha(source)
             android.util.Log.i("LiquidTabWeRead", "Bound home: ${found.tabs.map { it.role }}")
         }
         val current = binding ?: return
         if (!current.active()) return
         if (!masked) {
-            if (current.selected() == null || current.row.visibility != View.VISIBLE) return
+            if (current.selected() == null || current.row.visibility == View.GONE) return
             masked = true
         }
         // The shell stays attached for page visibility. Its invisible inner row cannot

@@ -127,30 +127,33 @@ internal object HongguoAdapter : TargetAdapter {
         } && row.javaClass.name == "com.dragon.read.widget.BottomTabBarLayout"
 
     internal fun cells(row: ViewGroup): List<View>? {
-        if (row.childCount !in targetSpec.preferredSlots || !row.isAttachedToWindow) return null
+        if (!row.isAttachedToWindow) return null
+        val visible = io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport
+            .visibleHorizontalTabViews(row, overlapTolerancePx = 0) ?: return null
+        if (visible.size !in targetSpec.preferredSlots) return null
         val buttons = buttons(row)
+        val buttonViews = buttons?.mapNotNull { it?.let(::buttonView) }?.toHashSet()
         val native = isNativeRow(row)
-        if (!native && buttons?.size != row.childCount) return null
-        val cells = List(row.childCount, row::getChildAt)
-        for ((index, cell) in cells.withIndex()) {
-            if (!cell.isClickable || cell.width <= 0 || cell.height <= 0 ||
-                (index > 0 && cells[index - 1].right > cell.left)) return null
-            val button = buttons?.getOrNull(index)?.let(::buttonView)
-            if (button !== cell) {
-                if (!native || HongguoNavigationArtwork.title(cell) == null) return null
-                if (button != null && button.isAttachedToWindow &&
-                    generateSequence(button.parent) { it.parent }.none { it === cell }) return null
-            }
+        if (!native && buttonViews == null) return null
+        for (cell in visible) {
+            if (!cell.isClickable) return null
+            if (buttonViews?.contains(cell) != true &&
+                (!native || HongguoNavigationArtwork.title(cell) == null)
+            ) return null
         }
-        return cells
+        return visible
     }
 
     internal fun pageRoles(row: ViewGroup, cells: List<View>): List<HongguoPage?>? {
-        val buttons = buttons(row).orEmpty()
-        if (buttons.size != cells.size || cells.indices.any { buttons[it]?.let(::buttonView) !== cells[it] })
+        val buttonsByView = buttons(row).orEmpty()
+            .filterNotNull()
+            .mapNotNull { btn -> buttonView(btn)?.let { it to btn } }
+            .toMap()
+        if (cells.any { it !in buttonsByView }) {
             return cells.map { HongguoPage.fromNativeLabel(HongguoNavigationArtwork.title(it)?.text?.toString()) }
-        val roles = buttons.mapIndexed { index, button ->
-            if (button == null || buttonView(button) !== cells[index]) return null
+        }
+        val roles = cells.map { cell ->
+            val button = buttonsByView[cell] ?: return null
             val getter = tabTypeAccessors.getOrPutNullable(button.javaClass) {
                 runCatching {
                     button.javaClass.methods.singleOrNull {
@@ -161,7 +164,7 @@ internal object HongguoAdapter : TargetAdapter {
             }
             val type = runCatching { getter?.invoke(button) as? Enum<*> }.getOrNull()
             HongguoPage.fromNativeType(type?.name)
-                ?: HongguoPage.fromNativeLabel(HongguoNavigationArtwork.title(cells[index])?.text?.toString())
+                ?: HongguoPage.fromNativeLabel(HongguoNavigationArtwork.title(cell)?.text?.toString())
         }
         return roles.takeIf { it.filterNotNull().distinct().size == it.count { role -> role != null } }
     }

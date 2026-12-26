@@ -43,8 +43,8 @@ android {
         applicationId = "com.sheopeard.liquidtab"
         minSdk = 35
         targetSdk = 37
-        versionCode = 231
-        versionName = "3.0.21"
+        versionCode = 232
+        versionName = "3.0.22"
         buildConfigField("Boolean", "BETA_BUILD", "false")
         buildConfigField("boolean", "INCLUDE_SYSTEM_UI", "true")
         buildConfigField("boolean", "DEBUG_FUSION_TWO_ROWS", "false")

@@ -62,13 +62,13 @@ private class FanqieState : AppNavigationState {
             if (now < nextProbe) return
             val bound = FanqieBinding.bind(source)
             if (bound == null || !bound.active() || bound.selected() == null ||
-                bound.inner.visibility != View.VISIBLE) {
+                bound.inner.visibility == View.GONE) {
                 nextProbe = now + 400
                 Log.w("LiquidTabFanqie", "Missing unique active home row, clickable titles or selection")
                 return
             }
             home = bound
-            originalAlpha = source.alpha
+            originalAlpha = io.github.offlineglass.hook.adapters.adaptive.AdaptiveTabSupport.captureSafeAlpha(source)
             Log.i("LiquidTabFanqie", "Bound ${bound.tabs.size} native home tabs")
         }
         val current = home ?: return

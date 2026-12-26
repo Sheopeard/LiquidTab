@@ -5,13 +5,17 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.widget.ScrollView
+import io.github.offlineglass.hook.adapters.adaptive.AdaptiveViewportEngine
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Home owns the fixed reservation; each vertical list owns its scrollable end inset.
- * Observe layout changes, including lazy pager mounts and native inset redispatch.
+ * Observe layout and scroll changes, including lazy pager mounts and native inset redispatch.
  * Never walk a list's items or change the window, a reader, or a detail fragment. */
-internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable {
+internal class HomeViewport :
+    ViewTreeObserver.OnGlobalLayoutListener,
+    ViewTreeObserver.OnScrollChangedListener,
+    Runnable {
     private var home: WeReadBinding? = null
     private var observer: ViewTreeObserver? = null
     private var gap = 0
@@ -29,7 +33,7 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
         val insets = page.rootWindowInsets ?: return
         if (insets.isVisible(WindowInsets.Type.ime())) return
         val nav = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
-        if (nav <= 0 || abs(missing - nav) > 1) return
+        if (nav <= 0 || abs(missing - nav) > TOLERANCE_PX) return
         val lp = wrapper.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val reservation = when {
             lp.bottomMargin == missing -> Reservation(page, wrapper, missing, true)
@@ -48,7 +52,10 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
         if (binding !== home || observer?.isAlive != true) {
             restore()
             home = binding
-            observer = binding.pager.viewTreeObserver.also { it.addOnGlobalLayoutListener(this) }
+            observer = binding.pager.viewTreeObserver.also {
+                it.addOnGlobalLayoutListener(this)
+                it.addOnScrollChangedListener(this)
+            }
         }
         extendHome(binding)
         selected = tab
@@ -56,12 +63,32 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
         refresh(binding)
     }
 
+    private fun reapplyReservations() {
+        outer?.reapply()
+        for (res in reservations.values) {
+            res.reapply()
+        }
+    }
+
+    private fun scheduleRefresh(delayMs: Long) {
+        if (scheduled) return
+        scheduled = home?.pager?.postDelayed(this, delayMs) == true
+    }
+
     override fun onGlobalLayout() {
         val binding = home ?: return
         if (!binding.active()) return
         extendHome(binding)
-        if (scheduled) return
-        scheduled = home?.pager?.postDelayed(this, 100L) == true
+        reapplyReservations()
+        scheduleRefresh(100L)
+    }
+
+    override fun onScrollChanged() {
+        val binding = home ?: return
+        if (!binding.active()) return
+        extendHome(binding)
+        reapplyReservations()
+        scheduleRefresh(120L)
     }
 
     override fun run() {
@@ -91,8 +118,8 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
                         val lp = it.layoutParams as? ViewGroup.MarginLayoutParams
                         lp != null && (lp.height == 0 || lp.height == ViewGroup.LayoutParams.MATCH_PARENT) &&
                             it.width == page.width && it.top == 0 &&
-                            (reservations.containsKey(it) || lp.bottomMargin == nativeHeight &&
-                                abs(page.height - it.bottom - nativeHeight) <= 1)
+                            (reservations.containsKey(it) || (lp.bottomMargin > 0 && abs(lp.bottomMargin - nativeHeight) <= TOLERANCE_PX &&
+                                abs(page.height - it.bottom - nativeHeight) <= TOLERANCE_PX))
                     } ?: continue
                     reserve(page, wrapper, nativeHeight, margin = true)
                     wrapper
@@ -108,11 +135,25 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
                 }
                 else -> {
                     // This page has no id. Its direct pager and native 44dp inset identify it.
-                    val browse = page.named("browse_viewpager") ?: continue
-                    val inset = (44f * page.resources.displayMetrics.density).roundToInt()
-                    if (browse.width != page.width || abs(page.height - browse.bottom - page.paddingBottom) > 1) continue
-                    reserve(page, page, inset, margin = false)
-                    browse
+                    val browse = page.named("browse_viewpager")
+                    if (browse != null) {
+                        val inset = (44f * page.resources.displayMetrics.density).roundToInt()
+                        if (browse.width != page.width || abs(page.height - browse.bottom - page.paddingBottom) > TOLERANCE_PX) continue
+                        reserve(page, page, inset, margin = false)
+                        browse
+                    } else if (page.paddingBottom > 0 && abs(page.paddingBottom - nativeHeight) <= TOLERANCE_PX) {
+                        reserve(page, page, nativeHeight, margin = false)
+                        page
+                    } else {
+                        val fallback = page.uniqueChild<ViewGroup> {
+                            val lp = it.layoutParams as? ViewGroup.MarginLayoutParams
+                            lp != null && it.width == page.width && it.height >= page.height / 2 &&
+                                (reservations.containsKey(it) ||
+                                    (lp.bottomMargin > 0 && abs(lp.bottomMargin - nativeHeight) <= TOLERANCE_PX))
+                        } ?: continue
+                        reserve(page, fallback, nativeHeight, margin = true)
+                        fallback
+                    }
                 }
             }
             // Avoid walking the offscreen RN trees during a scroll.
@@ -128,8 +169,9 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
     private fun reserve(page: ViewGroup, view: ViewGroup, expected: Int, margin: Boolean) {
         val value = if (margin) (view.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin
             ?: return else view.paddingBottom
-        if (value == 0 || abs(value - expected) > 1) return
-        reservations[view] = Reservation(page, view, value, margin).also { it.write(0) }
+        if (value == 0 || abs(value - expected) > TOLERANCE_PX) return
+        reservations.putIfAbsent(view, Reservation(page, view, value, margin))
+        reservations[view]?.write(0)
     }
 
     // Follow only large viewport branches, stopping at the first vertical scroller.
@@ -137,15 +179,21 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
     private fun bindLists(page: ViewGroup, parent: ViewGroup, depth: Int, remaining: Int): Int {
         if (depth > 12 || remaining <= 0) return remaining
         var budget = remaining
+        val nativeHeight = home?.bar?.height ?: 0
         for (i in 0 until parent.childCount) {
             if (--budget <= 0) break
             val child = parent.getChildAt(i) as? ViewGroup ?: continue
             if (child.visibility != View.VISIBLE || child.height < page.height / 2 ||
-                child.width < page.width * .4f || child.bottom < parent.height - 1) continue
+                child.width < page.width * .4f || child.bottom < parent.height - TOLERANCE_PX) continue
             if (child is ScrollView || child.isRecycler()) {
                 // ViewPager2 also uses RecyclerView, but scrolls horizontally.
                 if (child !is ScrollView && !child.canScrollVertically(1) && !child.canScrollVertically(-1) &&
                     (child.canScrollHorizontally(1) || child.canScrollHorizontally(-1))) {
+                    budget = bindLists(page, child, depth + 1, budget)
+                    continue
+                }
+                if (child !is ScrollView && AdaptiveViewportEngine.hasNestedFeedChild(child, nativeHeight, TOLERANCE_PX)) {
+                    ends.remove(child)?.restore()
                     budget = bindLists(page, child, depth + 1, budget)
                     continue
                 }
@@ -165,7 +213,10 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
     }
 
     fun restore() {
-        observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(this)
+        observer?.takeIf { it.isAlive }?.let {
+            it.removeOnGlobalLayoutListener(this)
+            it.removeOnScrollChangedListener(this)
+        }
         home?.pager?.removeCallbacks(this)
         scheduled = false
         observer = null
@@ -186,11 +237,23 @@ internal class HomeViewport : ViewTreeObserver.OnGlobalLayoutListener, Runnable 
                 view.layoutParams = lp
             } else view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, value)
         }
+        fun reapply() {
+            if (!view.isAttachedToWindow) return
+            val current = if (margin) (view.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin
+                else view.paddingBottom
+            if (current != null && current > 0 && abs(current - original) <= TOLERANCE_PX) {
+                write(0)
+            }
+        }
         fun restore() {
             val current = if (margin) (view.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin
                 else view.paddingBottom
             if (current == 0) write(original)
         }
+    }
+
+    private companion object {
+        const val TOLERANCE_PX = AdaptiveViewportEngine.DEFAULT_TOLERANCE_PX
     }
 
     private class EndInset(val page: ViewGroup, val list: ViewGroup) {
